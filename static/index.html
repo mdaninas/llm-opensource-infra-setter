@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="id" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#101010" />
+    <title>LLM Test Dashboard</title>
+    <link rel="icon" href="/img/brand.svg" type="image/svg+xml" />
+    <link rel="preload" href="/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/css/dashboard.css?v=red" />
+    <link rel="stylesheet" href="/css/workspace.css" />
+    <link rel="stylesheet" href="/css/chat.css" />
+    <link rel="stylesheet" href="/css/providers.css" />
+    <script src="/vendor/marked.min.js" defer></script>
+    <script src="/vendor/purify.min.js" defer></script>
+    <script src="/vendor/highlight.min.js" defer></script>
+    <script type="importmap">
+      {"imports": {
+        "/js/ui.js": "/js/ui.js?v=red",
+        "/js/models.js": "/js/models.js?v=red",
+        "/js/pages/chat.js": "/js/pages/chat.js?v=red",
+        "/js/pages/admin.js": "/js/pages/admin.js?v=red"
+      }}
+    </script>
+    <script type="module" src="/js/app.js?v=red"></script>
+  </head>
+  <body>
+    <div id="app"><main class="loading">Memuat dashboard…</main></div>
+    <div id="notices" role="status" aria-live="polite"></div>
+    <noscript>Aktifkan JavaScript untuk menggunakan dashboard.</noscript>
+  </body>
+</html>

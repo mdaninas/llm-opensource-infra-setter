@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Starter VM · LLM Test Dashboard</title>
+<style>
+  :root { color-scheme: light dark; --ink: #20312c; --muted: #52655d; --bg: #f0f4ef; --panel: #fbfdf9; --line: #c6d3c9; --accent: #205b44; --on-accent: #fff; --danger: #9a282a }
+  @media (prefers-color-scheme: dark) { :root { --ink: #e3ece4; --muted: #adc0b2; --bg: #131a17; --panel: #1b2621; --line: #405247; --accent: #a2d9b6; --on-accent: #123122; --danger: #ffacab } }
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink); font: 1rem/1.5 'Segoe UI', sans-serif }
+  header { padding: 1.25rem clamp(1.25rem, 6vw, 5rem); border-bottom: 1px solid var(--line); font-weight: 700 }
+  main { width: min(34rem, calc(100% - 2rem)); margin: clamp(3rem, 11vh, 7rem) auto }
+  h1 { font-size: clamp(2.4rem, 7vw, 3.6rem); margin: 0 0 1.5rem; line-height: 1.08; letter-spacing: -.055em }
+  section, form { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: clamp(1.25rem, 4vw, 2rem) }
+  label { display: block; font-weight: 650; margin-bottom: .5rem }
+  input { width: 100%; padding: .75rem; margin-bottom: 1rem; font: inherit; border: 1px solid var(--line); border-radius: .45rem; color: var(--ink); background: var(--bg) }
+  button, a { display: inline-block; padding: .65rem 1rem; font: inherit; font-weight: 650; border-radius: .5rem; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; text-decoration: none }
+  button.primary, a { background: var(--accent); color: var(--on-accent); border-color: var(--accent) }
+  button:disabled { opacity: .45; cursor: default }
+  button.danger { color: var(--danger) }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+  dl { margin: 0 0 1.25rem }
+  dt { color: var(--muted); font-size: .85rem }
+  dd { margin: 0 0 .75rem; font-weight: 650; overflow-wrap: anywhere }
+  .actions { display: flex; gap: .5rem; flex-wrap: wrap }
+  #message { color: var(--muted); min-height: 1.5em }
+  [hidden] { display: none !important }
+</style>
+<header>LLM Test Dashboard</header>
+<main>
+  <h1>Starter VM</h1>
+  <form id="login">
+    <label for="password">Kata sandi Starter</label>
+    <input type="password" id="password" autocomplete="current-password" required>
+    <button class="primary" type="submit">Masuk</button>
+  </form>
+  <section id="panel" aria-label="Kontrol VM" hidden>
+    <dl>
+      <dt>Instance</dt><dd id="machine"></dd>
+      <dt>Status VM</dt><dd id="state"></dd>
+      <dt>Dashboard</dt><dd id="health"></dd>
+    </dl>
+    <div class="actions">
+      <a id="dashboard" hidden>Buka dashboard</a>
+      <button class="primary" id="start">Hidupkan VM</button>
+      <button class="danger" id="stop">Matikan VM</button>
+      <button id="logout">Keluar</button>
+    </div>
+  </section>
+  <p id="message" role="status" aria-live="polite"></p>
+</main>
+<script>
+  const el = id => document.getElementById(id);
+  let password = '', timer, generation = 0, busy = false;
+  function signOut() {
+    generation++;
+    clearTimeout(timer);
+    password = '';
+    busy = false;
+    el('password').value = '';
+    el('login').hidden = false;
+    el('panel').hidden = true;
+    el('message').textContent = '';
+    el('password').focus();
+  }
+  async function request(action, confirm = '') {
+    const res = await fetch('/api/' + action, {
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({password, confirm})
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Permintaan gagal.');
+    return data;
+  }
+  async function refresh() {
+    const scope = generation;
+    clearTimeout(timer);
+    try {
+      const data = await request('status');
+      if (scope !== generation) return;
+      el('login').hidden = true;
+      el('panel').hidden = false;
+      el('password').value = '';
+      el('machine').textContent = data.instance + ' · ' + data.zone;
+      el('state').textContent = data.status + (data.fake ? ' (simulasi)' : '');
+      el('health').textContent = data.ready ? 'Siap' : data.status === 'RUNNING' ? 'Menunggu layanan' : 'Offline';
+      el('dashboard').hidden = !data.ready;
+      if (data.ready) el('dashboard').href = data.dashboard_url;
+      el('start').disabled = busy || data.status !== 'TERMINATED';
+      el('stop').disabled = busy || data.status !== 'RUNNING';
+      if (!busy) el('message').textContent = '';
+    } catch (err) {
+      if (scope !== generation) return;
+      if (el('panel').hidden) password = '';
+      el('message').textContent = err.message;
+    } finally {
+      if (scope === generation && password && !busy) timer = setTimeout(refresh, 6000);
+    }
+  }
+  async function power(action) {
+    if (busy || (action === 'stop' && !window.confirm('Matikan VM dan hentikan layanan dashboard?'))) return;
+    generation++;
+    const scope = generation;
+    clearTimeout(timer);
+    busy = true;
+    el('start').disabled = el('stop').disabled = true;
+    el('message').textContent = 'Mengirim permintaan…';
+    let failure = '';
+    try { await request(action, action === 'stop' ? 'STOP' : ''); }
+    catch (err) { failure = err.message; }
+    if (scope !== generation) return;
+    busy = false;
+    await refresh();
+    if (scope === generation && failure) el('message').textContent = failure;
+  }
+  el('login').onsubmit = event => { event.preventDefault(); generation++; password = el('password').value; refresh(); };
+  el('start').onclick = () => power('start');
+  el('stop').onclick = () => power('stop');
+  el('logout').onclick = signOut;
+</script>
+</html>

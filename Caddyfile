@@ -1,0 +1,4 @@
+{$CADDY_SITE} {
+    header X-Content-Type-Options nosniff
+    reverse_proxy app:8080
+}

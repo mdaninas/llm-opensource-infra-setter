@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+/data/
+target/
+/images.tar
+/.secret_key
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key

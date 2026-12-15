@@ -1,0 +1,48 @@
+name: llm-dashboard
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      APP_PASSWORD: ${APP_PASSWORD:?Isi APP_PASSWORD di .env}
+      SECRET_KEY: ${SECRET_KEY:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      TRUST_PROXY: "true"
+      SESSION_HOURS: ${SESSION_HOURS:-168}
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_BASE_URL: ${HF_BASE_URL:-}
+      HF_DEFAULT_MODELS: ${HF_DEFAULT_MODELS:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      VLLM_BASE_URL: ${VLLM_BASE_URL:-}
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
+      GCP_ENABLE_POWER: ${GCP_ENABLE_POWER:-false}
+      GCP_FAKE: ${GCP_FAKE:-0}
+      CLOUD_RUN_SERVICE_ACCOUNT: ${CLOUD_RUN_SERVICE_ACCOUNT:-}
+      CLOUD_RUN_INVOKER_SERVICE_ACCOUNT: ${CLOUD_RUN_INVOKER_SERVICE_ACCOUNT:-}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
+      GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_REDIRECT_URI:-}
+      AUTO_STOP_DEFAULT_MIN: ${AUTO_STOP_DEFAULT_MIN:-60}
+      STARTER_URL: ${STARTER_URL:-}
+    volumes:
+      - dashboard-data:/data
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [app]
+    labels:
+      llm-dashboard.caddyfile-hash: "${CADDYFILE_HASH:-manual}"
+    environment:
+      CADDY_SITE: ${CADDY_SITE:-http://localhost}
+    ports:
+      - "${CADDY_BIND:-127.0.0.1}:80:80"
+      - "${CADDY_BIND:-127.0.0.1}:443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+volumes:
+  dashboard-data:
+  caddy-data:
+  caddy-config:
