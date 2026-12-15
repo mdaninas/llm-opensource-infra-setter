@@ -1,20 +1,30 @@
 # LLM Test Dashboard
 
-Uji model OpenAI-compatible lewat chat streaming, bandingkan jawaban di Arena, atau jalankan satu suite ke beberapa model. Dashboard menyimpan percakapan, hasil uji, dan metrik di SQLite. Frontend disertakan dalam binary Rust.
+Chat with language models, compare their answers side by side, and run the same tests across several models. The dashboard saves conversations, test results, and performance metrics in SQLite.
 
-## Instal paket di VM GCP
+Run the dashboard on a CPU-only VM. From your browser, connect to a hosted provider such as Hugging Face or deploy a private model to Google Cloud Run.
 
-Unduh [paket Linux amd64](https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download/llm-dashboard-linux-amd64.tar.gz) dari [GitHub Releases](https://github.com/mdaninas/llm-opensource-infra-setter/releases). Gunakan aset bernama `llm-dashboard-linux-amd64.tar.gz`. Aset ini memuat image dashboard dan Caddy serta skrip instalasi. Arsip otomatis *Source code* hanya berisi kode.
+[Install on a VM](#install-on-a-vm) · [Try Hugging Face](#try-hugging-face) · [Deploy to Cloud Run](#deploy-to-cloud-run) · [Update](#update-and-back-up) · [Troubleshoot](#troubleshooting) · [Develop locally](#local-development)
 
-### Pemasangan pertama
+## Install on a VM
 
-Gunakan VM Debian atau Ubuntu **x86_64** dengan systemd dan akses `sudo`. Untuk inferensi di Cloud Run, dashboard cukup memakai CPU. VM memerlukan koneksi untuk pengunduhan, instalasi Docker bila belum ada, penerbitan sertifikat, dan penggunaan API cloud. Jika `curl` belum tersedia, jalankan `sudo apt-get update && sudo apt-get install -y curl ca-certificates`.
+The [VM package](https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download/llm-dashboard-linux-amd64.tar.gz) includes the dashboard and Caddy, the web server that handles HTTPS. The installer sets up Docker and Compose if needed and loads both images from the archive. You can skip Git, Rust, and registry login.
 
-Jalankan perintah berikut dari direktori induk instalasi, misalnya direktori home di VM.
+Before you start, check your VM.
+
+- **Operating system** — Ubuntu or Debian with systemd, SSH, `sudo`, and internet access.
+- **Processor** — Run `uname -m` on the VM. This package requires `x86_64` (amd64).
+- **Access** — Private access works over SSH. For public HTTPS, point your domain to the VM's external IP and allow inbound TCP ports 80 and 443 before installation.
+
+### 1. Download and install
+
+**On the VM**, run the following block. It downloads the [latest release](https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest), checks its SHA-256 checksum, and installs the dashboard in `~/llm-dashboard`.
 
 ```bash
+cd "$HOME"
 base=https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download
 pkg=llm-dashboard-linux-amd64.tar.gz
+
 curl -fSL "$base/$pkg" -o "$pkg" &&
 curl -fsSL "$base/$pkg.sha256" -o "$pkg.sha256" &&
 sha256sum -c "$pkg.sha256" &&
@@ -22,162 +32,253 @@ tar -xzf "$pkg" &&
 bash llm-dashboard/init.sh
 ```
 
-Jika paket dan checksum sudah disalin ke VM, mulai dari langkah `sha256sum` menggunakan nama berkas yang sama. Skrip memuat `images.tar` ke Docker dan menjalankan Compose dengan `--no-build --pull never`. VM tidak memerlukan Git, Rust, atau login ke registry. Paket tidak membuat model maupun resource GCP berbayar secara otomatis.
+If `curl` is missing, run `sudo apt-get update && sudo apt-get install -y curl ca-certificates`, then retry the block. If you already copied the package and its `.sha256` file into your home directory, skip the two `curl` lines.
 
-Pilih cara akses saat skrip pertama kali berjalan.
+### 2. Choose how to open the dashboard
 
-- **Domain HTTPS** — masukkan nama domain, misalnya `llm.example.org`. Arahkan DNS ke IP eksternal VM dan izinkan TCP 80 serta 443. Caddy mengurus sertifikat. Untuk melewati pertanyaan, jalankan `bash llm-dashboard/init.sh llm.example.org`. [Panduan HTTPS Caddy](https://caddyserver.com/docs/automatic-https)
-- **Privat lewat SSH** — tekan Enter atau gunakan `bash llm-dashboard/init.sh --local`. Ini juga pilihan bawaan untuk instalasi pertama tanpa terminal interaktif. Port web hanya terikat ke loopback VM. Di komputer Anda, buka terminal lain dan jalankan `ssh -N -L 18080:127.0.0.1:80 -o ExitOnForwardFailure=yes USER@IP_VM` dengan akun dan alamat SSH VM. Selama tunnel aktif, akses [dashboard privat](http://localhost:18080/#server).
+The first time you run the installer, it asks for a domain. **Press Enter for private access** if you just want to try the dashboard.
 
-Skrip membuat `.env` dengan izin `600` dan kata sandi acak, memasang Docker Engine serta Compose jika diperlukan, mengaktifkan Docker saat boot, menjalankan container, dan memeriksa `/api/health` melalui Caddy di VM. Untuk melihat kata sandi, jalankan `grep '^APP_PASSWORD=' llm-dashboard/.env` dari direktori induk di terminal pribadi VM. Simpan di pengelola kata sandi. Jangan unggah `.env` atau volume data.
+| Access | What to enter on the VM | How to open it |
+| --- | --- | --- |
+| Private SSH tunnel | Press Enter | Start the tunnel below, then open [localhost:18080](http://localhost:18080/#server). |
+| Public HTTPS | Your domain, such as `llm.example.org`, without `https://` | Open your domain over HTTPS once [Caddy](https://caddyserver.com/docs/automatic-https) gets the certificate. |
 
-Setelah login, buka **Server & VM → Model di Google Cloud**. Dashboard dapat memakai service account VM atau Google OAuth. Ikuti [panduan izin](#izin-project-dan-layanan) sebelum melakukan deployment. Skrip tidak mengubah IAM, DNS, firewall, atau kontrol daya VM.
+**For private access only**, run this command **on your own computer**. Replace `USER` and `VM_IP` with the same SSH username and address you use to reach the VM. Keep this terminal open while using the dashboard.
 
-### Pembaruan
-
-Jalankan ulang blok pemasangan di atas dari direktori induk yang sama. Paket mengganti skrip dan image, serta mempertahankan `llm-dashboard/.env` dan volume Compose berisi SQLite, kunci sesi, dan sertifikat. Cadangkan data sebelum memperbarui. Hindari `docker compose down -v` karena opsi tersebut menghapus volume.
-
-Dari folder `llm-dashboard`, jalankan `bash init.sh` bila hanya ingin mengulang instalasi paket yang sudah ada atau menerapkan konfigurasi baru.
-
-Untuk berpindah dari mode privat ke domain, edit `.env` dan ubah `CADDY_SITE=llm.example.org`, `CADDY_BIND=0.0.0.0`, serta `COOKIE_SECURE=true`. Gunakan domain Anda lalu jalankan `bash init.sh` lagi. Jika memakai OAuth, perbarui juga alamat callback. Untuk diagnosis startup, jalankan `sudo docker compose ps` dan `sudo docker compose logs --tail=50 app caddy`.
-
-### Penerbitan paket
-
-Setiap push ke `main` menjalankan [Package dashboard](https://github.com/mdaninas/llm-opensource-infra-setter/actions/workflows/package.yml). GitHub Actions membangun image Linux amd64, mengemasnya dengan Caddy, lalu menguji instalasi dari arsip dan endpoint kesehatan. Setelah lulus, workflow menerbitkan dua hasil berikut.
-
-- **GitHub Releases** memuat arsip VM dan checksum SHA-256 untuk pengguna yang ingin instalasi mandiri.
-- **GitHub Packages** menyimpan image aplikasi `ghcr.io/mdaninas/llm-opensource-infra-setter:latest` dan tag `sha-<SHA commit lengkap>`. Untuk pemakaian image secara terpisah, akses mengikuti [visibilitas paket GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
-
-## Menjalankan dashboard dan model di GCP
-
-Dashboard dapat berjalan di komputer Anda sementara inferensi berjalan di project Google Cloud Anda. Di Windows, jalankan `target/release/llm-dashboard.exe` lalu buka [Server & VM](http://127.0.0.1:8080/#server). Untuk menjalankannya dari source, pasang Rust stable, compiler C/C++ dan CMake, lalu jalankan `cargo run --locked --bin llm-dashboard`.
-
-### Hubungkan Google Cloud dari browser
-
-Dashboard memakai satu koneksi Google untuk seluruh ruang kerja. Siapa pun yang diberi akses administrator dashboard dapat menjalankan operasi sesuai izin koneksi itu. Untuk hosting, aktifkan HTTPS dan `APP_PASSWORD`, pertahankan volume `/data`, dan simpan kunci sesi beserta database saat memindahkan instalasi.
-
-- **Dashboard di Google Cloud.** Pasang service account pada host melalui Google Cloud Console. Di Compute Engine gunakan scope `cloud-platform` dan atur akses lewat IAM. Dashboard mendeteksi identitas host dari metadata. Administrator dapat langsung memilih project yang dapat diakses identitas itu.
-- **Dashboard di laptop atau hosting lain.** Buka **Server & VM → Model di Google Cloud** dan pilih pengaturan koneksi Google. Pengelola membuat klien OAuth bertipe **Web application** di Google Auth Platform. Salin URL callback yang ditampilkan dashboard ke **Authorized redirect URIs**, lalu simpan Client ID dan Client Secret lewat formulir dashboard. Untuk hosting gunakan URL HTTPS domain publik, misalnya `https://llm.example.org/oauth/google/callback`. Untuk pengujian pada komputer sendiri gunakan URL loopback yang ditampilkan. Jika aplikasi OAuth berstatus *Testing*, tambahkan akun penguji di bagian **Audience**. [Klien Google OAuth](https://console.cloud.google.com/auth/clients) · [Panduan OAuth aplikasi web](https://developers.google.com/identity/protocols/oauth2/web-server)
-
-Klik tombol hubungkan akun dan setujui izin di halaman Google. Aplikasi menyimpan koneksi untuk pekerjaan deployment yang terus berjalan setelah tab browser ditutup. Pengelola juga bisa memasok konfigurasi aplikasi lewat pengaturan hosting `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, dan `GOOGLE_OAUTH_REDIRECT_URI`. Daftarkan callback domain baru di Google ketika memindahkan dashboard.
-
-Agar daftar project dapat dimuat, aktifkan Cloud Resource Manager API di project yang menaungi klien OAuth dan pastikan akun terhubung dapat membaca project tujuan. [Buka Cloud Resource Manager API di Console](https://console.cloud.google.com/apis/library/cloudresourcemanager.googleapis.com)
-
-### Izin project dan layanan
-
-Pilih project dengan billing aktif dari daftar. Form memeriksa API dan menyediakan aktivasi setelah dikonfirmasi. Gunakan tautan Billing atau IAM di Google Cloud Console jika project memerlukan penautan akun billing atau pemberian izin. Untuk menyalakan API, akun yang melakukan aktivasi memerlukan izin `serviceusage.services.enable`. [Aktivasi API di Google Cloud](https://docs.cloud.google.com/service-usage/docs/enable-disable)
-
-- Identitas pengelola membutuhkan izin membuat, membaca, dan menghapus layanan Cloud Run, serta menggunakan identitas runtime model. Contoh peran adalah **Cloud Run Developer** pada project dan **Service Account User** pada identitas runtime.
-- Dengan identitas host Google Cloud, berikan **Cloud Run Invoker** pada identitas yang memanggil model privat. Untuk koneksi OAuth dari browser, dashboard meminta token identitas berumur pendek untuk akun pemanggil melalui IAM Service Account Credentials API. Akun Google yang dihubungkan memerlukan **Service Account OpenID Connect Identity Token Creator** pada akun pemanggil. Akun pemanggil memerlukan **Cloud Run Invoker** pada layanan atau project. [Izin token service account](https://docs.cloud.google.com/iam/docs/service-account-permissions) · [Invokasi layanan privat](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)
-- Untuk memilih identitas secara eksplisit, set `CLOUD_RUN_SERVICE_ACCOUNT` (runtime model) dan `CLOUD_RUN_INVOKER_SERVICE_ACCOUNT` (pemanggil lewat OAuth) pada hosting dashboard. Gunakan identitas dengan izin sesuai fungsi masing-masing.
-
-### Deploy dari dashboard
-
-Buka **Server & VM → Model di Google Cloud → Deploy model**. Pilih project dari daftar, cek status API, kemudian pilih region, nama layanan, dan model. Tinjau kapasitas dan persetujuan biaya, lalu buat layanan. Dashboard mencatat deployment di SQLite dan melanjutkan pemantauan setelah restart. Jika dashboard diakses lewat jaringan, aktifkan login melalui `APP_PASSWORD`. Konfigurasi `GCP_FAKE` hanya menyimulasikan kontrol daya VM.
-
-Saat status menjadi **Siap**, klik **Pakai di Chat**. Provider juga tersedia di Arena dan Uji batch. Setiap layanan menjalankan satu model dengan Ollama pada Cloud Run privat, menggunakan 2 vCPU, 4 GiB RAM, dan skala 0–1 instance. Saat instance baru dimulai, runtime mengunduh bobot model kembali. Membuka daftar model menggunakan katalog tersimpan. Chat atau tes koneksi dapat membangunkan instance dan menimbulkan biaya. Untuk menghapus layanan di GCP, pilih **Hapus** pada deployment dan konfirmasikan nama layanan.
-
-Untuk memakai Hugging Face, buka **Provider → Hugging Face → Hubungkan**, masukkan token, lalu pilih **Simpan dan aktifkan**. Di **Chat**, pilih provider Hugging Face dan gunakan tombol **Cari model** di kolom Model. Pencarian ini juga tersedia di **Arena** dan **Uji batch**. Anda dapat mengetik ID model langsung, termasuk sufiks provider bila didukung, misalnya `openai/gpt-oss-20b:groq`.
-
-Provider juga bisa dikonfigurasi lewat `HF_TOKEN` atau `OPENAI_API_KEY` sebelum dashboard dimulai. Untuk provider kustom, gunakan URL dasar yang diakhiri `/v1` dan ID model yang disediakan server tersebut.
-
-Untuk membuat executable Windows, jalankan `cargo build --release --locked --bin llm-dashboard`. Runtime inferensi berjalan pada layanan GCP yang dipilih.
-
-Untuk menjalankan unit test Rust dan pengujian integrasi API, jalankan perintah berikut dari root proyek. Skrip Python 3 menyiapkan data sementara dan menjalankan dashboard serta mock pada port lokal tersendiri.
-
-```sh
-cargo test --locked
-cargo build --locked --bin llm-dashboard --example mock_llm
-python tests/api_smoke.py
+```bash
+ssh -N -L 18080:127.0.0.1:80 -o ExitOnForwardFailure=yes USER@VM_IP
 ```
 
-Uji instalasi dan pembaruan VM dengan `python tests/init_smoke.py`. Pengujian ini menggunakan Bash, direktori sementara, dan simulasi perintah sistem. Jika Docker CLI dengan Compose tersedia, konfigurasi juga diperiksa dengan Compose asli. Di Windows, arahkan variabel `BASH_EXE` ke executable Git Bash.
+For an unattended first install, use `bash ~/llm-dashboard/init.sh --local` for private access or pass your domain in place of `--local`. The installer defaults to private access when it cannot prompt you.
 
-## Menggunakan dashboard
+### 3. Sign in
 
-- **Chat** menyimpan pesan, parameter, dan metrik tiap jawaban. Pilih model yang mendukung masukan gambar sebelum melampirkan gambar.
-- **Arena** menjalankan prompt ke beberapa model sekaligus. Pilih pemenang setelah membaca jawabannya.
-- **Uji Batch** menjalankan kasus dalam suite dan menampilkan hasil cek otomatis. Anda dapat menilai jawaban dan mengekspor hasil ke CSV.
-- **Metrik** menampilkan waktu hingga token pertama (TTFT), latensi, throughput, dan jumlah token. Ketika provider tidak mengirim usage, dashboard menandai estimasinya.
-- **Server & VM** menampilkan pemakaian sumber daya dan pengaturan auto-stop. Konfirmasi `STOP` untuk mematikan VM secara manual. Setelah VM mati, buka Starter untuk menghidupkannya kembali.
+**On the VM**, display the generated password in a private terminal.
 
-## Pengembangan dari source dengan Docker Compose
+```bash
+grep '^APP_PASSWORD=' ~/llm-dashboard/.env
+```
 
-Gunakan Docker Engine dengan Compose v2 atau lebih baru. Salin `.env.example` ke `.env` dan isi `APP_PASSWORD`. Untuk penggunaan lokal, biarkan nilai domain serta cookie sesuai contoh, lalu jalankan dari root proyek.
+Copy the value after `=` into the password field and select **Masuk** (Sign in). Save the password in a password manager. The guide uses the Indonesian button names you will see on screen, with English translations.
 
-```sh
+**Choose your first model.** [Hugging Face](#try-hugging-face) is the shortest path if you already have a token. Choose [Cloud Run](#deploy-to-cloud-run) to run a model in your own Google Cloud project. Installing the dashboard alone creates no Cloud Run services.
+
+## Try Hugging Face
+
+1. Create a [Hugging Face token](https://huggingface.co/settings/tokens) with **Make calls to Inference Providers** enabled.
+2. Open **Provider**, find **Hugging Face**, and click **Hubungkan** (Connect).
+3. Paste the token and click **Simpan dan aktifkan** (Save and enable).
+4. Open **Chat**, choose Hugging Face, and use **Cari model** (Search models) to pick a model. You can also enter a model ID such as `openai/gpt-oss-20b:groq` if your provider supports it.
+5. Send a short prompt. For example, try “Explain how a solar eclipse works in two sentences.”
+
+You can also set `HF_TOKEN` or `OPENAI_API_KEY` in `.env` and rerun the installer. For a custom OpenAI-compatible provider, enter its base URL ending in `/v1` and a model ID it serves.
+
+## Deploy to Cloud Run
+
+Open **Server & VM → Model di Google Cloud** (Models on Google Cloud). Choose **Qwen2.5 0.5B** or **SmolLM2 360M**. Each model runs on its own private Cloud Run service using Ollama. The service runs at most one instance with 2 vCPUs and 4 GiB of memory, and can scale to zero when idle.
+
+> **Shared access and costs**
+>
+> Everyone who can sign in to this dashboard can use its Google Cloud connection. Share the password only with trusted operators. Deploying a service, testing a connection, or sending a prompt can incur Google Cloud charges.
+
+### Connect Google Cloud
+
+Choose one of the following options. You can complete both through a browser.
+
+**Option A — Use the VM's service account.** On Compute Engine, attach a service account to the VM, use the `cloud-platform` access scope, and grant the [permissions below](#google-cloud-permissions). When you see **Identitas server Google Cloud** (Google Cloud server identity), [create a service](#create-and-test-a-service).
+
+**Option B — Sign in with Google.** Use this when hosting elsewhere or when you want a different Google identity.
+
+1. Click **Siapkan login Google** (Set up Google sign-in). If the VM already has a service account, expand **Gunakan akun Google lain** (Use another Google account) first.
+2. In [Google Auth Platform](https://console.cloud.google.com/auth/clients), configure the consent screen and create a **Web application** OAuth client. If the app is in testing, add your account under **Audience**.
+3. Copy the exact redirect URI shown by the dashboard into **Authorized redirect URIs**. A hosted dashboard might use `https://llm.example.org/oauth/google/callback`.
+4. Enter the client ID and client secret in the dashboard. Click **Simpan konfigurasi** (Save configuration).
+5. Click **Hubungkan akun Google** (Connect Google account), then **Lanjutkan ke Google** (Continue to Google). Review and approve the requested permissions.
+
+For server-managed OAuth, set `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `GOOGLE_OAUTH_REDIRECT_URI` in `.env`. See Google's [web server OAuth guide](https://developers.google.com/identity/protocols/oauth2/web-server).
+
+### Google Cloud permissions
+
+Use a project with active billing. Ask your Google Cloud administrator to check the following access for your chosen connection.
+
+| Task | Who needs access | Role or permission |
+| --- | --- | --- |
+| Create, view, and delete services | VM service account or connected Google user | Cloud Run Developer on the project |
+| Assign the model's runtime identity | Same deployer | Service Account User on the runtime service account |
+| Call a private model | VM service account or the service account used for OAuth calls | Cloud Run Invoker on the service or project |
+| Request an identity token with OAuth | Connected Google user | Service Account OpenID Connect Identity Token Creator on the calling service account |
+| Enable missing APIs | Person or account enabling them | `serviceusage.services.enable` on the project |
+
+To choose specific accounts, set `CLOUD_RUN_SERVICE_ACCOUNT` for the model and `CLOUD_RUN_INVOKER_SERVICE_ACCOUNT` for calls made through OAuth. For details, see [private service authentication](https://docs.cloud.google.com/run/docs/authenticating/service-to-service), [service account permissions](https://docs.cloud.google.com/iam/docs/service-account-permissions), and [enabling APIs](https://docs.cloud.google.com/service-usage/docs/enable-disable).
+
+### Create and test a service
+
+1. Click **Deploy model** and select a project. To enter one manually, choose **Masukkan Project ID lain…** and use a project ID such as `team-models-123`. The numeric project number will fail validation.
+2. Review the billing and API checks. If prompted, select **Aktifkan API yang diperlukan** (Enable required APIs), then **Ya, aktifkan API** (Confirm). OAuth calls also need the IAM Service Account Credentials API.
+3. Choose a region, service name, and model. Review the resources and cost confirmation, then click **Buat layanan Cloud Run** (Create Cloud Run service).
+4. Wait for **Siap** (Ready), then select **Pakai di Chat** (Use in Chat). The first reply can take a few minutes because a new instance downloads the model weights.
+
+The dashboard saves deployment status in SQLite and resumes monitoring after a restart. **Disconnecting Google leaves deployed services running.** To remove a service, click **Hapus** (Delete), enter its exact name, and confirm with **Hapus deployment** (Delete deployment).
+
+## Compare and evaluate models
+
+| Page | What you can do |
+| --- | --- |
+| **Chat** | Stream a response and review saved messages, settings, and metrics. Choose a vision-capable model before attaching an image. |
+| **Arena** | Send one prompt to several models and pick the best answer. |
+| **Uji batch** (Batch tests) | Run a test suite, review automatic checks, score answers, and export a CSV. |
+| **Metrik** (Metrics) | Compare time to first token, latency, throughput, and token counts. Estimated usage is marked when a provider omits it. |
+| **Server & VM** | Monitor resource usage, manage deployments, and configure optional VM power controls. |
+
+## Update and back up
+
+**Install a newer release.** Back up your data, then rerun the [download and install block](#1-download-and-install) from the same home directory. The package replaces the scripts and container images. Your `.env` file and Docker volumes stay in place.
+
+**Apply configuration changes.** After editing `~/llm-dashboard/.env`, run `bash ~/llm-dashboard/init.sh`. This reuses the package already on the VM. To switch from SSH to HTTPS, set the following values with your own domain. Update the OAuth redirect URI in Google and the dashboard if you use OAuth.
+
+```dotenv
+CADDY_SITE=llm.example.org
+CADDY_BIND=0.0.0.0
+COOKIE_SECURE=true
+```
+
+**Back up the workspace.** From `~/llm-dashboard`, run `sudo docker compose stop app`, copy the entire `llm-dashboard_dashboard-data` volume and the `.env` file to protected storage, then run `sudo docker compose start app`. Keep the database and its secret key together. Backups can contain conversations, tokens, and passwords.
+
+> **Avoid `docker compose down -v`.** The `-v` flag deletes the volumes containing dashboard data and Caddy certificates.
+
+## Troubleshooting
+
+| Problem | What to check |
+| --- | --- |
+| The checksum fails | Download the archive and its matching `.sha256` file from the same [release](https://github.com/mdaninas/llm-opensource-infra-setter/releases) and verify again before extracting. |
+| The installer reports a missing `images.tar` | Choose the asset named `llm-dashboard-linux-amd64.tar.gz`. GitHub's *Source code* archives only contain source files. |
+| The private URL does not open | Keep the SSH tunnel running on your computer and open `http://localhost:18080`. If you change the local port, use that port in the browser too. |
+| HTTPS is unavailable | Check that the domain points to the VM's external IP and that TCP ports 80 and 443 are reachable. Check the Caddy logs below. |
+| The project list is empty | Check project read access. For OAuth, enable the [Cloud Resource Manager API](https://console.cloud.google.com/apis/library/cloudresourcemanager.googleapis.com) in the project that owns your OAuth client. You can also enter the project ID manually. |
+| The model is ready but Chat returns a permission error | Check the calling service account's Cloud Run Invoker role and, for OAuth, the user's token creation role. |
+
+To check the containers and their latest logs, run these commands on the VM.
+
+```bash
+cd ~/llm-dashboard
+sudo docker compose ps
+sudo docker compose logs --tail=50 app caddy
+```
+
+## Local development
+
+The following commands use a **source checkout**. Run them from the repository root. If you installed the VM package, you can skip this section.
+
+### Run with Docker Compose
+
+Use Docker Engine and Compose v2 or later. Copy [`.env.example`](.env.example) to `.env` and set a strong `APP_PASSWORD`. Keep the default local address and cookie settings for development.
+
+```bash
 docker compose up -d --build
 docker compose ps
 ```
 
-Kunjungi [dashboard melalui Caddy](http://localhost). Caddy meneruskan permintaan ke port 8080 internal. Dalam Compose, `TRUST_PROXY=true` memungkinkan aplikasi menggunakan IP klien yang diteruskan Caddy untuk batas percobaan login. Saat menjalankan binary secara langsung, nilai bawaannya `false`.
+Open [http://localhost](http://localhost). Caddy forwards requests to the dashboard on port 8080 inside Docker. Compose sets `TRUST_PROXY=true` so the dashboard can use the client IP forwarded by Caddy for login rate limiting.
 
-| Jenis backend | Pengaturan dan perintah |
-| --- | --- |
-| Provider eksternal | Isi token provider, lalu jalankan Compose biasa. |
-| vLLM di GPU NVIDIA | Pastikan `nvidia-smi -L` berhasil dan Docker memiliki NVIDIA Container Toolkit. Pilih `VLLM_MODEL` dan jalankan `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build`. Lihat proses unduh dan pemuatan model dengan `docker compose -f docker-compose.yml -f docker-compose.gpu.yml logs -f vllm`. |
+### Run with Rust
 
-Pada GPU, pilih tag `VLLM_IMAGE` yang cocok dengan versi driver CUDA dan kapasitas GPU. Override menyetel FP16 dan membatasi panjang konteks lewat `VLLM_MAX_MODEL_LEN`. Cache model menggunakan volume tersendiri. [Dokumentasi image vLLM](https://docs.vllm.ai/en/stable/deployment/docker/)
+Install stable Rust, a C/C++ compiler, and CMake. Run `cargo run --locked --bin llm-dashboard`, then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The standalone binary uses `./data` by default. Set `DATA_DIR` to change it. Keep the server on loopback when `APP_PASSWORD` is empty.
 
-Data dashboard ada pada volume `llm-dashboard_dashboard-data` atau direktori `DATA_DIR` (default `./data`) untuk binary lokal. Untuk mencadangkan SQLite beserta kunci sesi, hentikan aplikasi, salin seluruh isi volume atau direktori data, lalu hidupkan aplikasi kembali. Simpan cadangan dengan akses terbatas karena data dapat mencakup pesan dan kredensial provider.
+For a Windows release build, run `cargo build --release --locked --bin llm-dashboard` and launch `target/release/llm-dashboard.exe`. The Rust binary includes the web interface.
 
-## Opsional — Buat VM Compute Engine dan Starter
+### Run the tests
 
-Gunakan Bash dengan Google Cloud CLI, project yang sudah memiliki billing, dan akun operator dengan izin membuat VM, IP eksternal, firewall, service account, dan custom role. Siapkan domain yang DNS-nya dapat Anda ubah. Skrip membuat resource berbayar saat Anda menjalankannya.
+```bash
+cargo test --locked
+cargo build --locked --bin llm-dashboard --example mock_llm
+python tests/api_smoke.py
+python tests/init_smoke.py
+```
 
-### 1. Buat VM dan IP statis
+Use Python 3. The API tests start temporary dashboard and mock model processes. The installer tests use Bash and temporary directories. They also check the Compose configuration when the Docker CLI is available. On Windows, set `BASH_EXE` to the path of Git Bash.
 
-```sh
-export GCP_PROJECT=project-anda
+### How releases work
+
+Each push to `main` runs the [package workflow](.github/workflows/package.yml). GitHub Actions builds the Linux amd64 image, bundles it with Caddy, installs the archive on a clean runner, and checks `/api/health`. After the tests pass, it publishes two formats.
+
+- [GitHub Releases](https://github.com/mdaninas/llm-opensource-infra-setter/releases) provides the VM archive and SHA-256 checksum.
+- [GitHub Packages](https://github.com/mdaninas/llm-opensource-infra-setter/pkgs/container/llm-opensource-infra-setter) provides the dashboard image at `ghcr.io/mdaninas/llm-opensource-infra-setter:latest`. Use the `sha-<full-commit-sha>` tag to pin a build. Access depends on [registry visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+
+## Optional infrastructure tools
+
+These tools require the full source checkout. Expand only the sections you need.
+
+<details>
+<summary>Create a Compute Engine VM with the Google Cloud CLI</summary>
+
+Run the following commands from an operator machine with Bash and the Google Cloud CLI. Replace `your-project-id` with a project that has active billing. Your account needs permission to create VMs, external IPs, firewall rules, service accounts, and custom roles. **These commands create billable resources.**
+
+```bash
+export GCP_PROJECT=your-project-id
 export GCP_INSTANCE=llm-dashboard-vm
 export GCP_ZONE=asia-southeast2-a
 bash deploy/gcp/create-vm.sh cpu
 ```
 
-Pilihan `cpu` menggunakan `e2-standard-4` dengan Debian. Untuk GPU, cek kuota akselerator proyek/region dan pilih keluarga Deep Learning VM CUDA yang masih aktif, lalu buat **satu** VM dengan profil yang sesuai.
+The CPU profile uses a Debian `e2-standard-4` VM. For a custom VPC, set `GCP_NETWORK` and `GCP_SUBNET` before running the script. The subnet must be in the VM's region.
 
-```sh
+The script reserves a static IP, opens ports 80 and 443 for the tagged VM, and grants its service account permission to read, start, and stop that instance through the `vmPowerOperator` role. Cloud Run deployment requires [separate permissions](#google-cloud-permissions).
+
+Point your domain's DNS A record to the printed IP, arrange SSH access, then [install the package](#install-on-a-vm) on the VM. See [instance IAM bindings](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/add-iam-policy-binding).
+
+</details>
+
+<details>
+<summary>Run vLLM on an NVIDIA GPU</summary>
+
+For a new GPU VM, check [available GPU zones](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones) and your quota. Set the same project and instance variables as in the CPU example. Choose a CUDA image family, then run **one** GPU profile in place of the CPU profile.
+
+```bash
 gcloud compute images list --project=deeplearning-platform-release \
   --filter='family~common-cu AND status=READY' --format='table(family,name)'
-export GCP_GPU_IMAGE_FAMILY=keluarga-image-yang-dipilih
-# T4 di Jakarta
+export GCP_GPU_IMAGE_FAMILY=your-image-family
 export GCP_ZONE=asia-southeast2-a
 bash deploy/gcp/create-vm.sh t4
-# Atau pilih l4 dengan GCP_ZONE=asia-southeast1-a untuk G2 di Singapura.
 ```
 
-Profil T4 menggunakan `n1-standard-8` dengan satu T4. Profil L4 menggunakan `g2-standard-8`. Ketersediaan kapasitas bergantung pada zona. Untuk VPC khusus, berikan `GCP_NETWORK` dan `GCP_SUBNET`. Subnet harus berada di region yang sama dengan zona. [Lokasi GPU Compute Engine](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones)
+The T4 profile uses an `n1-standard-8` VM with one T4. For an L4 on a `g2-standard-8` VM, choose a supported zone and use the `l4` profile.
 
-Buat DNS **A** dari domain dashboard ke IP statis yang dicetak skrip. Firewall menyiapkan port 80 dan 443 untuk Caddy pada VM bertag aplikasi. Siapkan akses SSH operator sesuai kebijakan jaringan proyek.
+On the GPU host, verify that `nvidia-smi -L` works. In the full source directory, configure `.env` with a password, access settings, and `VLLM_MODEL`. Run `bash deploy/gcp/setup-vm.sh gpu` for both installation and updates. The script installs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) if needed.
 
-**Izin service account.** Peran kustom `vmPowerOperator` memuat `compute.instances.get`, `compute.instances.start`, dan `compute.instances.stop`. Skrip mengikatnya langsung pada instance yang dipilih. VM menggunakan scope `cloud-platform` dan memperoleh token singkat dari metadata server. Starter menggunakan service account terpisah dengan binding pada instance yang sama. [Binding IAM instance](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/add-iam-policy-binding)
+For a host that already has Docker and the toolkit, you can run Compose directly.
 
-### 2. Pasang dashboard di VM
+```bash
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml logs -f vllm
+```
 
-Masuk ke VM melalui SSH dan ikuti [pemasangan pertama](#pemasangan-pertama). Untuk memakai Starter, pilih domain HTTPS. Jika ingin mengaktifkan kontrol daya setelah pengaturan IAM selesai, atur `GCP_ENABLE_POWER=true` di `.env` dan jalankan ulang `bash init.sh`. Peran `vmPowerOperator` hanya mengatur daya VM. Izin deployment Cloud Run perlu diatur terpisah.
+Choose a [vLLM image](https://docs.vllm.ai/en/stable/deployment/docker/) compatible with your CUDA driver using `VLLM_IMAGE`. The GPU configuration uses FP16, a separate model cache volume, and `VLLM_MAX_MODEL_LEN` to limit the context length.
 
-Untuk profil GPU dengan vLLM, gunakan direktori source lengkap dan jalankan `bash deploy/gcp/setup-vm.sh gpu` setelah konfigurasi tersedia. Mode ini memerlukan driver NVIDIA aktif pada host dan memasang Container Toolkit bila diperlukan. Gunakan perintah profil GPU yang sama untuk pembaruan. [Docker Engine](https://docs.docker.com/engine/install/debian/) · [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+</details>
 
-### 3. Deploy Starter di Cloud Run
+<details>
+<summary>Start and stop the dashboard VM with Starter</summary>
 
-Kembali ke terminal operator dengan `GCP_PROJECT`, `GCP_ZONE`, dan `GCP_INSTANCE` yang sama. Untuk source deployment, akun build proyek perlu peran `roles/run.builder`. Operator juga memerlukan izin deploy, bertindak sebagai service account, mengatur akses secret, dan mengizinkan akses publik ke layanan. [Prasyarat Cloud Run source deployment](https://docs.cloud.google.com/run/docs/deploying-source-code)
+Starter is a separate Cloud Run web app that stays reachable when the dashboard VM is off. It uses a password stored in Secret Manager. The deployment script creates a publicly reachable sign-in page, so choose a strong, unique password.
 
-```sh
+First, set up the dashboard with HTTPS and the instance-level `vmPowerOperator` role from `create-vm.sh`. On the operator machine, keep `GCP_PROJECT`, `GCP_ZONE`, and `GCP_INSTANCE` set to the target VM. Review the [Cloud Run source deployment requirements](https://docs.cloud.google.com/run/docs/deploying-source-code) and [Secret Manager setup](https://docs.cloud.google.com/run/docs/configuring/services/secrets).
+
+```bash
 export DASHBOARD_URL=https://llm.example.org
 bash deploy/gcp/deploy-starter.sh
 ```
 
-Pada pemasangan pertama, masukkan kata sandi Starter saat diminta. Skrip menyimpannya di Secret Manager dan memasang nomor versi aktif pada revisi Cloud Run. Setel `STARTER_URL` pada `.env` di VM dengan URL layanan hasil deploy, kemudian jalankan kembali `setup-vm.sh` dengan mode semula. [Secret Manager di Cloud Run](https://docs.cloud.google.com/run/docs/configuring/services/secrets)
+Enter the Starter password when prompted. On the dashboard VM, set `STARTER_URL` to the printed URL and `GCP_ENABLE_POWER=true` in `~/llm-dashboard/.env`. Run `bash ~/llm-dashboard/init.sh` to apply the settings.
 
-Starter tetap dapat diakses saat VM berhenti. Masuk, pilih **Hidupkan VM**, dan tunggu **Buka dashboard**. Tautan muncul setelah Compute Engine berstatus `RUNNING` dan Starter berhasil membaca `/api/health` melalui domain dashboard. Status diperbarui setiap enam detik selama halaman terbuka. Untuk fallback lewat CLI gunakan `bash deploy/gcp/vm-power.sh status`, `start`, atau `stop`.
+Use **Server & VM** to configure idle shutdown or type `STOP` to stop the VM manually. In Starter, click **Hidupkan VM** (Start VM). Once the VM is running and the health check passes, click **Buka dashboard** (Open dashboard). The CLI alternative is `bash deploy/gcp/vm-power.sh status`, with `start` and `stop` also available.
 
-Anda juga dapat menjajal Starter tanpa GCP. Jalankan dashboard lokal terlebih dahulu, lalu pada terminal Bash terpisah jalankan perintah berikut dan buka [Starter lokal](http://127.0.0.1:8081).
+To test Starter locally, start the dashboard first. In another terminal, run the following command and open [http://127.0.0.1:8081](http://127.0.0.1:8081).
 
-```sh
-GCP_FAKE=1 PORT=8081 STARTER_PASSWORD='uji-lokal' DASHBOARD_URL=http://127.0.0.1:8080 \
+```bash
+GCP_FAKE=1 PORT=8081 STARTER_PASSWORD='local-test-only' DASHBOARD_URL=http://127.0.0.1:8080 \
   cargo run --locked --manifest-path starter/Cargo.toml
 ```
 
-Simulasi Starter menyimpan status VM dalam prosesnya sendiri. Tombol daya mengubah status simulasi. Pemeriksaan kesehatan tetap menghubungi dashboard lokal.
+`GCP_FAKE=1` simulates VM power controls only. Model deployments still use real Google Cloud services. For a fixed schedule, see [Compute Engine instance schedules](https://docs.cloud.google.com/compute/docs/instances/schedule-instance-start-stop).
 
-Bila memerlukan jadwal tetap, buat *instance schedule* di region VM, tentukan zona waktu (misalnya `Asia/Jakarta`), lalu pasang kebijakan pada instance. Compute Engine Service Agent memerlukan izin start dan stop untuk menjalankan jadwal. Pengaturan ini terpisah dari auto-stop berdasarkan aktivitas dashboard. [Jadwal VM Compute Engine](https://docs.cloud.google.com/compute/docs/instances/schedule-instance-start-stop)
+</details>
