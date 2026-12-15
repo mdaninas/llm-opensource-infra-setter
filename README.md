@@ -8,17 +8,35 @@ Run the dashboard on a CPU-only VM. From your browser, connect to a hosted provi
 
 ## Install on a VM
 
-The [VM package](https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download/llm-dashboard-linux-amd64.tar.gz) includes the dashboard and Caddy, the web server that handles HTTPS. The installer sets up Docker and Compose if needed and loads both images from the archive. You can skip Git, Rust, and registry login.
-
-Before you start, check your VM.
-
-- **Operating system** — Ubuntu or Debian with systemd, SSH, `sudo`, and internet access.
-- **Processor** — Run `uname -m` on the VM. This package requires `x86_64` (amd64).
-- **Access** — Private access works over SSH. For public HTTPS, point your domain to the VM's external IP and allow inbound TCP ports 80 and 443 before installation.
+Use an **Ubuntu or Debian x86_64 (amd64) VM** with systemd, SSH, `sudo`, `curl`, and internet access. Run the installer as your regular SSH user. You can skip Git, Rust, and registry login.
 
 ### 1. Download and install
 
-**On the VM**, run the following block. It downloads the [latest release](https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest), checks its SHA-256 checksum, and installs the dashboard in `~/llm-dashboard`.
+**On the VM**, paste this single line for private access. For a public domain, use the HTTPS option below instead.
+
+```bash
+setup=$(curl -fsSL https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download/install.sh) && bash -c "$setup"
+```
+
+The [installer](install.sh) downloads the [latest VM package](https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest), verifies its SHA-256 checksum, extracts it to `~/llm-dashboard`, and runs `init.sh`. It installs Docker and Compose if needed, loads the bundled dashboard and Caddy images, and waits for `/api/health` to respond before showing the dashboard URL.
+
+<details>
+<summary>Install with a public HTTPS domain</summary>
+
+Point your domain to the VM's external IP and allow inbound TCP ports 80 and 443. Replace `llm.example.org` with your domain, without `https://`, in the command below.
+
+```bash
+setup=$(curl -fsSL https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download/install.sh) && bash -c "$setup" -- llm.example.org
+```
+
+[Caddy](https://caddyserver.com/docs/automatic-https) obtains the HTTPS certificate. For an existing private installation, see [how to change the access settings](#update-and-back-up).
+
+</details>
+
+<details>
+<summary>Install manually or use a package you already downloaded</summary>
+
+If you copied both release files into your home directory, skip the two `curl` lines. When `init.sh` asks for a domain, press Enter for private access or enter your domain for HTTPS.
 
 ```bash
 cd "$HOME"
@@ -32,24 +50,19 @@ tar -xzf "$pkg" &&
 bash llm-dashboard/init.sh
 ```
 
-If `curl` is missing, run `sudo apt-get update && sudo apt-get install -y curl ca-certificates`, then retry the block. If you already copied the package and its `.sha256` file into your home directory, skip the two `curl` lines.
+</details>
 
-### 2. Choose how to open the dashboard
+### 2. Open the dashboard
 
-The first time you run the installer, it asks for a domain. **Press Enter for private access** if you just want to try the dashboard.
+**Public HTTPS** — Open the HTTPS address printed by the installer, then [sign in](#3-sign-in).
 
-| Access | What to enter on the VM | How to open it |
-| --- | --- | --- |
-| Private SSH tunnel | Press Enter | Start the tunnel below, then open [localhost:18080](http://localhost:18080/#server). |
-| Public HTTPS | Your domain, such as `llm.example.org`, without `https://` | Open your domain over HTTPS once [Caddy](https://caddyserver.com/docs/automatic-https) gets the certificate. |
-
-**For private access only**, run this command **on your own computer**. Replace `USER` and `VM_IP` with the same SSH username and address you use to reach the VM. Keep this terminal open while using the dashboard.
+**Private SSH access (default)** — The dashboard listens only on the VM's loopback interface. Run the following command **on your own computer**. Replace `USER` and `VM_IP` with the SSH username and address you use to reach the VM.
 
 ```bash
 ssh -N -L 18080:127.0.0.1:80 -o ExitOnForwardFailure=yes USER@VM_IP
 ```
 
-For an unattended first install, use `bash ~/llm-dashboard/init.sh --local` for private access or pass your domain in place of `--local`. The installer defaults to private access when it cannot prompt you.
+Keep the tunnel open and visit [http://localhost:18080](http://localhost:18080/#server) in your browser.
 
 ### 3. Sign in
 
@@ -132,7 +145,7 @@ The dashboard saves deployment status in SQLite and resumes monitoring after a r
 
 ## Update and back up
 
-**Install a newer release.** Back up your data, then rerun the [download and install block](#1-download-and-install) from the same home directory. The package replaces the scripts and container images. Your `.env` file and Docker volumes stay in place.
+**Install a newer release.** Back up your data, then rerun the [one-line command](#1-download-and-install) as the same SSH user. It reuses your existing `.env`, access settings, password, and Docker volumes. The installer stops if `~/llm-dashboard` contains a source checkout.
 
 **Apply configuration changes.** After editing `~/llm-dashboard/.env`, run `bash ~/llm-dashboard/init.sh`. This reuses the package already on the VM. To switch from SSH to HTTPS, set the following values with your own domain. Update the OAuth redirect URI in Google and the dashboard if you use OAuth.
 
@@ -150,6 +163,7 @@ COOKIE_SECURE=true
 
 | Problem | What to check |
 | --- | --- |
+| `curl: command not found` | Run `sudo apt-get update && sudo apt-get install -y curl ca-certificates`, then retry the installer. |
 | The checksum fails | Download the archive and its matching `.sha256` file from the same [release](https://github.com/mdaninas/llm-opensource-infra-setter/releases) and verify again before extracting. |
 | The installer reports a missing `images.tar` | Choose the asset named `llm-dashboard-linux-amd64.tar.gz`. GitHub's *Source code* archives only contain source files. |
 | The private URL does not open | Keep the SSH tunnel running on your computer and open `http://localhost:18080`. If you change the local port, use that port in the browser too. |
@@ -192,6 +206,7 @@ For a Windows release build, run `cargo build --release --locked --bin llm-dashb
 cargo test --locked
 cargo build --locked --bin llm-dashboard --example mock_llm
 python tests/api_smoke.py
+python tests/install_smoke.py
 python tests/init_smoke.py
 ```
 
@@ -201,7 +216,7 @@ Use Python 3. The API tests start temporary dashboard and mock model processes. 
 
 Each push to `main` runs the [package workflow](.github/workflows/package.yml). GitHub Actions builds the Linux amd64 image, bundles it with Caddy, installs the archive on a clean runner, and checks `/api/health`. After the tests pass, it publishes two formats.
 
-- [GitHub Releases](https://github.com/mdaninas/llm-opensource-infra-setter/releases) provides the VM archive and SHA-256 checksum.
+- [GitHub Releases](https://github.com/mdaninas/llm-opensource-infra-setter/releases) provides the installer, VM archive, and SHA-256 checksum.
 - [GitHub Packages](https://github.com/mdaninas/llm-opensource-infra-setter/pkgs/container/llm-opensource-infra-setter) provides the dashboard image at `ghcr.io/mdaninas/llm-opensource-infra-setter:latest`. Use the `sha-<full-commit-sha>` tag to pin a build. Access depends on [registry visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 
 ## Optional infrastructure tools

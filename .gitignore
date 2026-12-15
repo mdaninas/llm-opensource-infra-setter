@@ -10,3 +10,4 @@ target/
 *.db-wal
 *.pem
 *.key
+__pycache__/

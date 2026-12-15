@@ -107,12 +107,12 @@ for attempt in {1..30}; do
             url=http://localhost:18080
         fi
         echo "Buka $url/#server"
-        echo "Untuk melihat kata sandi di terminal pribadi, jalankan grep '^APP_PASSWORD=' .env"
+        printf "Untuk melihat kata sandi di terminal pribadi, jalankan grep '^APP_PASSWORD=' %q\n" "$PWD/.env"
         exit 0
     fi
     sleep 2
 done
-echo "Dashboard belum merespons. Cek sudo docker compose logs --tail=50 app caddy" >&2
+printf 'Dashboard belum merespons. Cek log dengan cd %q && sudo docker compose logs --tail=50 app caddy\n' "$PWD" >&2
 if [[ $configured != http://localhost ]]; then
     echo "Periksa DNS domain ke IP VM, firewall TCP 80/443, dan penerbitan sertifikat Caddy." >&2
 fi

@@ -29,7 +29,10 @@ jobs:
           persist-credentials: false
 
       - name: Test VM installer
-        run: python3 tests/init_smoke.py -v
+        run: |
+          bash -n install.sh
+          python3 tests/install_smoke.py -v
+          python3 tests/init_smoke.py -v
 
       - name: Build dashboard and bundle both images
         run: |
@@ -68,5 +71,5 @@ jobs:
           gh release create "vm-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "LLM Dashboard · Linux amd64 · build $GITHUB_RUN_NUMBER" \
-            --notes "Ekstrak paket, masuk ke folder llm-dashboard, lalu jalankan bash init.sh. Image dashboard dan Caddy sudah disertakan. Commit $GITHUB_SHA." \
-            "$PACKAGE" "$PACKAGE.sha256"
+            --notes "Use the [one-command installer]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#install-on-a-vm) on an amd64 VM. The archive includes the dashboard and Caddy images. Commit $GITHUB_SHA." \
+            "$PACKAGE" "$PACKAGE.sha256" ../install.sh
