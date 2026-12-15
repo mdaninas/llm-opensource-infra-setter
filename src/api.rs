@@ -440,7 +440,7 @@ async fn snapshot(State(st): State<Shared>) -> Json<Value> {
 }
 
 async fn vm(State(st): State<Shared>) -> Json<Value> {
-    let mut data = if crate::instances::shell_project().is_some() {
+    let mut data = if crate::instances::in_cloud_shell() {
         json!({"on_gce":false, "cloud_shell":true})
     } else {
         st.gcp.status().await

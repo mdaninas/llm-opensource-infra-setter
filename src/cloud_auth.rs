@@ -1,16 +1,20 @@
 //! Server-side credentials for the Cloud Run control plane and private inference.
 
-use crate::{Shared, cloud_oauth, cloud_projects};
+use crate::{Shared, cloud_oauth, cloud_projects, instances};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Response, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    time::{Duration, Instant},
+    process::Stdio,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 
 const METADATA: &str = "http://metadata.google.internal/computeMetadata/v1";
+const CLOUD_PLATFORM: &str = "https://www.googleapis.com/auth/cloud-platform";
 const CONNECT: &str = "Hubungkan akun Google pada halaman Server & VM atau pasang service account pada host dashboard.";
+const SHELL_LOGIN: &str = "Akun Google Cloud Shell belum siap. Jalankan gcloud auth login atau pilih Authorize saat Cloud Shell meminta izin, lalu segarkan halaman.";
 
 #[derive(Clone)]
 pub struct MetadataProject {
@@ -18,9 +22,25 @@ pub struct MetadataProject {
     pub number: Option<String>,
 }
 
+/// A Google identity that the dashboard host provides without a browser sign-in.
+#[derive(Clone)]
+pub enum HostIdentity {
+    /// A Compute Engine service account with the cloud-platform scope.
+    Metadata,
+    /// The account that gcloud is authorized for in Cloud Shell.
+    Gcloud(String),
+}
+
+#[derive(Clone)]
+struct Probe {
+    project: Option<MetadataProject>,
+    identity: bool,
+}
+
 pub struct Credentials {
     metadata: Client,
-    metadata_probe: Mutex<Option<(Instant, Option<MetadataProject>)>>,
+    metadata_probe: Mutex<Option<(Instant, Probe)>>,
+    gcloud_probe: Mutex<Option<(Instant, Option<String>)>>,
     tokens: Mutex<HashMap<String, (Instant, String)>>,
 }
 
@@ -34,6 +54,7 @@ impl Credentials {
                 .build()
                 .expect("tidak bisa membuat klien metadata Google"),
             metadata_probe: Mutex::new(None),
+            gcloud_probe: Mutex::new(None),
             tokens: Mutex::new(HashMap::new()),
         }
     }
@@ -41,7 +62,7 @@ impl Credentials {
     async fn metadata_value(&self, path: &str) -> Option<String> {
         let response = self
             .metadata
-            .get(format!("{METADATA}/project/{path}"))
+            .get(format!("{METADATA}/{path}"))
             .header("Metadata-Flavor", "Google")
             .timeout(Duration::from_millis(1200))
             .send()
@@ -53,41 +74,99 @@ impl Credentials {
         Some(response.text().await.ok()?.trim().to_owned())
     }
 
-    pub async fn project(&self) -> Option<MetadataProject> {
+    async fn probe(&self) -> Probe {
         let mut probe = self.metadata_probe.lock().await;
-        if let Some((time, cached)) = &*probe {
-            if cached.is_some() || time.elapsed() < Duration::from_secs(30) {
-                return cached.clone();
-            }
+        if let Some((time, cached)) = &*probe
+            && (cached.identity || time.elapsed() < Duration::from_secs(30))
+        {
+            return cached.clone();
         }
-        let result = match self.metadata_value("project-id").await {
+        let project = match self.metadata_value("project/project-id").await {
             Some(id) if cloud_projects::valid_project(&id) => {
                 let number = self
-                    .metadata_value("numeric-project-id")
+                    .metadata_value("project/numeric-project-id")
                     .await
                     .filter(|n| cloud_projects::valid_number(n));
                 Some(MetadataProject { id, number })
             }
             _ => None,
         };
+        // A VM created without a service account still answers project queries.
+        let identity = project.is_some()
+            && self
+                .metadata_value("instance/service-accounts/default/scopes")
+                .await
+                .is_some_and(|scopes| scopes.split_whitespace().any(|s| s == CLOUD_PLATFORM));
+        let result = Probe { project, identity };
         *probe = Some((Instant::now(), result.clone()));
         result
     }
 
-    async fn token(&self, audience: Option<&str>) -> Result<String, String> {
-        if self.project().await.is_none() {
-            return Err(CONNECT.into());
+    pub async fn project(&self) -> Option<MetadataProject> {
+        self.probe().await.project
+    }
+
+    /// The project that the host identity belongs to, when it is known without an API call.
+    pub async fn home_project(&self) -> Option<MetadataProject> {
+        if instances::in_cloud_shell() {
+            return instances::shell_project().map(|id| MetadataProject { id, number: None });
         }
-        let key = audience.unwrap_or("access");
+        self.project().await
+    }
+
+    async fn gcloud_account(&self) -> Option<String> {
+        let mut probe = self.gcloud_probe.lock().await;
+        if let Some((time, cached)) = &*probe
+            && time.elapsed() < Duration::from_secs(60)
+        {
+            return cached.clone();
+        }
+        let account = gcloud(&["config", "get-value", "account"])
+            .await
+            .ok()
+            .filter(|a| valid_account(a));
+        *probe = Some((Instant::now(), account.clone()));
+        account
+    }
+
+    /// Cloud Shell always uses its gcloud account. Elsewhere only an attached
+    /// service account that may call Google Cloud APIs counts.
+    pub async fn host(&self) -> Option<HostIdentity> {
+        if instances::in_cloud_shell() {
+            return self.gcloud_account().await.map(HostIdentity::Gcloud);
+        }
+        self.probe()
+            .await
+            .identity
+            .then_some(HostIdentity::Metadata)
+    }
+
+    async fn token(&self, audience: Option<&str>) -> Result<String, String> {
+        let Some(host) = self.host().await else {
+            return Err(if instances::in_cloud_shell() {
+                SHELL_LOGIN
+            } else {
+                CONNECT
+            }
+            .into());
+        };
+        let identity = match &host {
+            HostIdentity::Metadata => "metadata",
+            HostIdentity::Gcloud(account) => account,
+        };
+        let key = format!("{identity} {}", audience.unwrap_or("access"));
         let mut cache = self.tokens.lock().await;
         cache.retain(|_, (expires, _)| *expires > Instant::now());
-        if let Some((_, value)) = cache.get(key) {
+        if let Some((_, value)) = cache.get(&key) {
             return Ok(value.clone());
         }
-        let (value, keep_seconds) = self.metadata_token(audience).await?;
+        let (value, keep_seconds) = match &host {
+            HostIdentity::Metadata => self.metadata_token(audience).await?,
+            HostIdentity::Gcloud(account) => gcloud_token(account, audience).await?,
+        };
         if cache.len() < 64 && keep_seconds > 0 {
             cache.insert(
-                key.into(),
+                key,
                 (
                     Instant::now() + Duration::from_secs(keep_seconds),
                     value.clone(),
@@ -136,6 +215,68 @@ impl Credentials {
     }
 }
 
+/// Runs gcloud without prompts. Its output can contain a token, so it never reaches the log.
+async fn gcloud(args: &[&str]) -> Result<String, ()> {
+    let mut cmd = tokio::process::Command::new("gcloud");
+    cmd.args(args)
+        .arg("--quiet")
+        .env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    String::from_utf8(output.stdout)
+        .map(|s| s.trim().to_owned())
+        .map_err(|_| ())
+}
+
+fn valid_account(account: &str) -> bool {
+    account.len() <= 254
+        && account.split_once('@').is_some_and(|(name, domain)| {
+            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+        && account.bytes().all(|b| b.is_ascii_graphic())
+}
+
+async fn gcloud_token(account: &str, audience: Option<&str>) -> Result<(String, u64), String> {
+    let account_flag = format!("--account={account}");
+    let Some(audience) = audience else {
+        let token = gcloud(&["auth", "print-access-token", &account_flag])
+            .await
+            .map_err(|_| SHELL_LOGIN.to_string())?;
+        // gcloud refreshes access tokens well before this window ends.
+        return Ok((validate_token(&token)?, 120));
+    };
+    // User accounts cannot choose an audience; Cloud Run accepts their gcloud ID token.
+    let audience_flag = format!("--audiences={audience}");
+    let mut args = vec!["auth", "print-identity-token", account_flag.as_str()];
+    if account.ends_with(".gserviceaccount.com") {
+        args.push(&audience_flag);
+    }
+    let token = gcloud(&args).await.map_err(|_| {
+        format!("Cloud Shell gagal memberi token identitas untuk {account}. Jalankan gcloud auth login, lalu coba lagi.")
+    })?;
+    let token = validate_token(&token)?;
+    let keep = seconds_left(&token)
+        .unwrap_or(0)
+        .saturating_sub(60)
+        .min(300);
+    Ok((token, keep))
+}
+
+fn seconds_left(jwt: &str) -> Option<u64> {
+    let payload = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?;
+    let expires = serde_json::from_slice::<Value>(&payload).ok()?["exp"].as_u64()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    expires.checked_sub(now)
+}
+
 fn google_metadata(response: &Response) -> bool {
     response
         .headers()
@@ -172,10 +313,24 @@ fn validate_token(raw: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// A connected Google account takes precedence. A saved grant that must be
+/// reconnected does not block a host that has its own Google identity.
+async fn workspace_token(st: &Shared) -> Result<Option<String>, String> {
+    match cloud_oauth::access_token(st).await {
+        Err(_)
+            if cloud_oauth::status(st)["reconnect_required"] == true
+                && st.cloud_auth.host().await.is_some() =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 /// The boolean indicates that the access token belongs to the connected Google user.
 /// Deriving both from the same call avoids confusing workspace and host identities.
 pub async fn control_credentials(st: &Shared) -> Result<(String, bool), String> {
-    match cloud_oauth::access_token(st).await? {
+    match workspace_token(st).await? {
         Some(token) => Ok((token, true)),
         None => Ok((st.cloud_auth.token(None).await?, false)),
     }
@@ -189,7 +344,7 @@ pub async fn identity_token(st: &Shared, audience: &str) -> Result<String, Strin
     if !is_service_origin(audience) {
         return Err("Origin Cloud Run untuk token identitas tidak valid.".into());
     }
-    let Some(access) = cloud_oauth::access_token(st).await? else {
+    let Some(access) = workspace_token(st).await? else {
         return st.cloud_auth.token(Some(audience)).await;
     };
     let row = st
@@ -227,29 +382,91 @@ pub async fn identity_token(st: &Shared, audience: &str) -> Result<String, Strin
 
 pub async fn setup_status(st: &Shared) -> Value {
     let oauth = cloud_oauth::status(st);
-    let (source, available, message) = if oauth["connected"] == true {
+    let shell = instances::in_cloud_shell();
+    let host = if oauth["connected"] == true {
+        None
+    } else {
+        st.cloud_auth.host().await
+    };
+    let (source, available, message, account) = if oauth["connected"] == true {
         (
             "oauth",
             true,
-            "Menggunakan akun Google yang terhubung ke ruang kerja.",
+            "Menggunakan akun Google yang terhubung ke ruang kerja.".to_owned(),
+            None,
         )
-    } else if oauth["reconnect_required"] == true {
-        ("unavailable", false, "Hubungkan ulang atau putuskan akun Google yang tersimpan.")
-    } else if st.cloud_auth.project().await.is_some() {
+    } else if let Some(HostIdentity::Gcloud(account)) = host {
+        (
+            "gcloud",
+            true,
+            format!("Terhubung otomatis dengan akun Cloud Shell {account}."),
+            Some(account),
+        )
+    } else if host.is_some() {
         (
             "metadata",
             true,
-            "Menggunakan service account yang terpasang pada server Google Cloud.",
+            "Menggunakan service account yang terpasang pada server Google Cloud.".to_owned(),
+            None,
+        )
+    } else if oauth["reconnect_required"] == true {
+        (
+            "unavailable",
+            false,
+            "Hubungkan ulang atau putuskan akun Google yang tersimpan.".to_owned(),
+            None,
         )
     } else {
-        ("unavailable", false, CONNECT)
+        (
+            "unavailable",
+            false,
+            if shell { SHELL_LOGIN } else { CONNECT }.to_owned(),
+            None,
+        )
     };
-    json!({"source":source, "available":available, "message":message, "oauth":oauth})
+    let project = if available && source != "oauth" {
+        st.cloud_auth.home_project().await.map(|p| p.id)
+    } else {
+        None
+    };
+    json!({"source":source, "available":available, "message":message, "account":account,
+        "project":project, "cloud_shell":shell, "oauth":oauth})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_gcloud_identity_token_lifetime() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, now + 600));
+        let left = seconds_left(&format!("header.{claims}.signature")).unwrap();
+        assert!((595..=600).contains(&left));
+        let expired = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, now - 5));
+        assert_eq!(seconds_left(&format!("h.{expired}.s")), None);
+        assert_eq!(seconds_left("opaque-access-token"), None);
+    }
+
+    #[test]
+    fn accepts_only_plain_gcloud_accounts() {
+        assert!(valid_account("dev@example.com"));
+        assert!(valid_account("runner@demo-project.iam.gserviceaccount.com"));
+        for invalid in [
+            "",
+            "(unset)",
+            "dev",
+            "@example.com",
+            "dev@",
+            "a@b@c",
+            "dev @example.com",
+        ] {
+            assert!(!valid_account(invalid), "{invalid}");
+        }
+    }
 
     #[test]
     fn restricts_identity_to_cloud_run_service_origins() {

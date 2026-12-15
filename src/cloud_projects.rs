@@ -118,7 +118,7 @@ pub async fn project_number(
 ) -> ApiResult<String> {
     check_project(project)?;
     if metadata
-        && let Some(home) = st.cloud_auth.project().await
+        && let Some(home) = st.cloud_auth.home_project().await
         && home.id == project
         && let Some(number) = home.number
     {
@@ -165,7 +165,7 @@ fn collect_projects(projects: &mut BTreeMap<String, Value>, data: &Value) {
 pub async fn list(State(st): State<Shared>) -> Reply {
     let (access, oauth) = credentials(&st).await?;
     let mut projects = BTreeMap::new();
-    if !oauth && let Some(home) = st.cloud_auth.project().await {
+    if !oauth && let Some(home) = st.cloud_auth.home_project().await {
         projects.insert(
             home.id.clone(),
             json!({"id":home.id,"name":home.id,"number":home.number}),

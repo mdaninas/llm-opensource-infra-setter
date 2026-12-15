@@ -28,8 +28,9 @@ Run the dashboard **inside your current [Cloud Shell](https://console.cloud.goog
    ```
 
 2. On the first run, choose a unique dashboard password of at least 12 characters. Type it twice. The terminal hides your input.
-3. Keep the process running. In the Cloud Shell toolbar, select **Web Preview → Preview on port 8080**. Sign in with the password you chose and click **Masuk**.
-4. [Review your VMs](#plan-infrastructure) or use **Cek spek minimum** to size a model. To send a prompt, [connect a provider](#try-hugging-face).
+3. If Cloud Shell asks you to authorize `gcloud`, click **Authorize**. The launcher prints the Google account and project that the dashboard uses.
+4. Keep the process running. In the Cloud Shell toolbar, select **Web Preview → Preview on port 8080**. Sign in with the password you chose and click **Masuk**.
+5. [Review your VMs](#plan-infrastructure) or use **Cek spek minimum** to size a model. To send a prompt, [connect a provider](#try-hugging-face) or [deploy a model to Cloud Run](#deploy-to-cloud-run). Cloud Run uses your Cloud Shell account automatically, so you don't need to set up Google sign-in.
 
 **Update from GitHub.** Each push to `main` starts the [release workflow](https://github.com/mdaninas/llm-opensource-infra-setter/actions/workflows/package.yml). Once it succeeds, press `Ctrl+C` in the dashboard terminal and run this command. It verifies the latest published package, replaces the cached server with its embedded web interface, and starts it using your existing password and database.
 
@@ -50,7 +51,7 @@ python3 ~/cloudshell.py
 | Use a different preview port | `python3 ~/cloudshell.py --port 8081`, then select port 8081 in Web Preview |
 | Back up the workspace | Stop the process and securely copy `~/.local/share/llm-dashboard/` including the database, secret key, and password file |
 
-The launcher verifies the release archive against its SHA-256 checksum, extracts the Linux x86_64 binary, and binds it to `127.0.0.1`. It disables power controls for the host. The login password is stored in a private file under your home directory. Anyone with access to that directory can read it.
+The launcher verifies the release archive against its SHA-256 checksum, extracts the Linux x86_64 binary, and binds it to `127.0.0.1`. It disables power controls for the host. The dashboard asks `gcloud` for short-lived tokens of your Cloud Shell account and never stores them. Anyone signed in to the dashboard can deploy and call Cloud Run models with that account. The login password is stored in a private file under your home directory. Anyone with access to that directory can read it.
 
 > [!NOTE]
 > Cloud Shell ends idle sessions. The dashboard goes offline when the session ends. Your files persist in a [standard Cloud Shell home directory](https://docs.cloud.google.com/shell/docs/how-cloud-shell-works) across sessions and projects, subject to [storage and inactivity limits](https://docs.cloud.google.com/shell/docs/quotas-limits). Use standard mode to keep your data. Any separately deployed resources keep their own lifecycle and billing.
@@ -240,13 +241,17 @@ Open **Server & VM → Model di Google Cloud** (Models on Google Cloud). Choose 
 
 ### Connect Google Cloud
 
-Choose one of the following options. You can complete both through a browser.
+The dashboard connects automatically when it runs in Cloud Shell or on a VM with a service account. Otherwise, sign in with Google.
+
+**In Cloud Shell — automatic.** The [launcher](#google-cloud-quickstart) uses the account that `gcloud` is authorized for. The page shows **Terhubung otomatis lewat Cloud Shell** (Connected automatically through Cloud Shell) with that account. [Create a service](#create-and-test-a-service). To use another account, run `gcloud auth login` and `gcloud config set account ACCOUNT`, then refresh the page. If you connect a Google account through OAuth, it takes precedence.
 
 **Option A — Use the VM's service account.** On Compute Engine, attach a service account to the VM, use the `cloud-platform` access scope, and grant the [permissions below](#google-cloud-permissions). When you see **Identitas server Google Cloud** (Google Cloud server identity), [create a service](#create-and-test-a-service).
 
+The dashboard only shows this identity when the VM's service account has the `cloud-platform` scope.
+
 **Option B — Sign in with Google.** Use this when hosting elsewhere or when you want a different Google identity.
 
-1. Click **Siapkan login Google** (Set up Google sign-in). If the VM already has a service account, expand **Gunakan akun Google lain** (Use another Google account) first.
+1. Click **Siapkan login Google** (Set up Google sign-in). In Cloud Shell, or if the VM already has a service account, expand **Gunakan akun Google lain** (Use another Google account) first.
 2. In [Google Auth Platform](https://console.cloud.google.com/auth/clients), configure the consent screen and create a **Web application** OAuth client. If the app is in testing, add your account under **Audience**.
 3. Copy the exact redirect URI shown by the dashboard into **Authorized redirect URIs**. A hosted dashboard might use `https://llm.example.org/oauth/google/callback`.
 4. Enter the client ID and client secret in the dashboard. Click **Simpan konfigurasi** (Save configuration).
@@ -260,9 +265,9 @@ Use a project with active billing. Ask your Google Cloud administrator to check 
 
 | Task | Who needs access | Role or permission |
 | --- | --- | --- |
-| Create, view, and delete services | VM service account or connected Google user | Cloud Run Developer on the project |
+| Create, view, and delete services | Cloud Shell account, VM service account, or connected Google user | Cloud Run Developer on the project |
 | Assign the model's runtime identity | Same deployer | Service Account User on the runtime service account |
-| Call a private model | VM service account or the service account used for OAuth calls | Cloud Run Invoker on the service or project |
+| Call a private model | Cloud Shell account, VM service account, or the service account used for OAuth calls | Cloud Run Invoker on the service or project |
 | Request an identity token with OAuth | Connected Google user | Service Account OpenID Connect Identity Token Creator on the calling service account |
 | Enable missing APIs | Person or account enabling them | `serviceusage.services.enable` on the project |
 
@@ -320,6 +325,7 @@ COOKIE_SECURE=true
 | The installer reports a missing `images.tar` | Choose the asset named `llm-dashboard-linux-amd64.tar.gz`. GitHub's *Source code* archives only contain source files. |
 | The private URL does not open | Keep the SSH tunnel running on your computer and open `http://localhost:18080`. If you change the local port, use that port in the browser too. |
 | HTTPS is unavailable | Check that the domain points to the VM's external IP and that TCP ports 80 and 443 are reachable. Check the Caddy logs below. |
+| Cloud Shell still asks to connect Google Cloud | In the Cloud Shell terminal, run `gcloud auth list` and check that an account is active. If none is, run `gcloud auth login`. Restart the launcher and click **Authorize** if Cloud Shell asks. |
 | The project list is empty | Check project read access. For OAuth, enable the [Cloud Resource Manager API](https://console.cloud.google.com/apis/library/cloudresourcemanager.googleapis.com) in the project that owns your OAuth client. You can also enter the project ID manually. |
 | The model is ready but Chat returns a permission error | Check the calling service account's Cloud Run Invoker role and, for OAuth, the user's token creation role. |
 
