@@ -14,6 +14,11 @@ pub struct Inventory {
     project: Option<String>,
 }
 
+/// Cloud Shell keeps its own gcloud login, which the dashboard uses instead of OAuth.
+pub fn in_cloud_shell() -> bool {
+    std::env::var("CLOUD_SHELL").as_deref() == Ok("true") || shell_project().is_some()
+}
+
 pub fn shell_project() -> Option<String> {
     // Older Cloud Shell launchers pass through Google's standard environment only.
     std::env::var("LLM_CLOUDSHELL_PROJECT")
@@ -154,7 +159,7 @@ pub async fn list(
     } else {
         let project = match query.project {
             Some(p) => p,
-            None => match st.cloud_auth.project().await {
+            None => match st.cloud_auth.home_project().await {
                 Some(home) => home.id,
                 None => {
                     return Ok(Json(

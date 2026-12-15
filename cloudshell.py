@@ -87,6 +87,33 @@ def password_for(folder):
     return password
 
 
+def gcloud_value(*args):
+    try:
+        result = subprocess.run(["gcloud", *args, "--quiet"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def authorize_google(project):
+    """Authorize the Cloud Shell account once so the dashboard can use it without OAuth."""
+    account = gcloud_value("config", "get-value", "account")
+    if not account:
+        print("Google Cloud is not connected. Run `gcloud auth login`, then restart the launcher.", flush=True)
+        return
+    try:
+        # Cloud Shell may show an Authorize prompt the first time a session uses credentials.
+        subprocess.run(["gcloud", "auth", "print-access-token", "--quiet", f"--account={account}"],
+                       stdout=subprocess.DEVNULL, check=True, timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        print(f"Google Cloud could not authorize {account}. Run `gcloud auth login`, "
+              "then restart the launcher.", flush=True)
+        return
+    where = f" in project {project}" if project else ". Run `gcloud config set project PROJECT_ID` to choose a project"
+    print(f"Google Cloud connected automatically as {account}{where}.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--update", action="store_true", help="refresh the cached binary")
@@ -104,11 +131,15 @@ def main():
     binary = folder / "llm-dashboard"
     if args.update or not binary.is_file():
         install(folder)
+    password = password_for(folder)
+    project = (os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("DEVSHELL_PROJECT_ID")
+               or gcloud_value("config", "get-value", "project"))
+    authorize_google(project)
     os.environ.update(
-        APP_PASSWORD=password_for(folder), DATA_DIR=str(folder / "data"),
+        APP_PASSWORD=password, DATA_DIR=str(folder / "data"),
         BIND=f"127.0.0.1:{args.port}", COOKIE_SECURE="true",
         GCP_ENABLE_POWER="false", GCP_FAKE="false", TRUST_PROXY="false",
-        LLM_CLOUDSHELL_PROJECT=os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("DEVSHELL_PROJECT_ID", ""),
+        CLOUD_SHELL="true", LLM_CLOUDSHELL_PROJECT=project,
     )
     print(f"Open Web Preview on port {args.port}. Press Ctrl+C to stop the dashboard.", flush=True)
     os.execv(binary, [str(binary)])

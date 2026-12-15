@@ -1,5 +1,8 @@
 """Check the Cloud Shell launcher with local release assets, without a GCP project."""
 
+from contextlib import redirect_stdout
+import io
+import json
 import os
 from pathlib import Path
 import platform
@@ -18,6 +21,21 @@ from api_smoke import Client, free_port, stop
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import cloudshell
+
+# Stands in for the authorized Cloud Shell gcloud and records each call.
+FAKE_GCLOUD = """#!/bin/sh
+set -eu
+echo "$*" >> "$(dirname "$0")/gcloud.log"
+case "$*" in
+  'config get-value account --quiet') echo dev@example.com ;;
+  'auth print-access-token --quiet --account=dev@example.com' | \\
+  'auth print-access-token --account=dev@example.com --quiet') echo fake-access-token ;;
+  'compute instances list --quiet --project demo-project --format=json(name,zone,machineType,status,creationTimestamp)')
+    echo '[{"name":"old","zone":"zones/demo-a","machineType":"types/e2-medium","status":"TERMINATED","creationTimestamp":"2025-01-01","metadata":"private"},
+           {"name":"new","zone":"zones/demo-b","machineType":"types/g2-standard-8","status":"RUNNING","creationTimestamp":"2026-01-01"}]' ;;
+  *) exit 1 ;;
+esac
+"""
 
 
 class CloudShellTest(unittest.TestCase):
@@ -47,15 +65,34 @@ class CloudShellTest(unittest.TestCase):
              patch("platform.system", return_value="Linux"), \
              patch("platform.machine", return_value="x86_64"), \
              patch("os.umask"), patch("os.chdir"), patch("os.execv") as run, \
+             patch.object(cloudshell, "authorize_google") as authorize, \
              patch.dict(os.environ, GCP_ENABLE_POWER="true", GOOGLE_CLOUD_PROJECT="demo-project"):
             cloudshell.main()
             run.assert_called_once_with(self.binary, [str(self.binary)])
+            authorize.assert_called_once_with("demo-project")
+            self.assertEqual(os.environ["CLOUD_SHELL"], "true")
             self.assertEqual(os.environ["APP_PASSWORD"], password)
             self.assertEqual(os.environ["BIND"], "127.0.0.1:8081")
             self.assertEqual(os.environ["DATA_DIR"], str(self.folder / "data"))
             self.assertEqual(os.environ["COOKIE_SECURE"], "true")
             self.assertEqual(os.environ["GCP_ENABLE_POWER"], "false")
             self.assertEqual(os.environ["LLM_CLOUDSHELL_PROJECT"], "demo-project")
+
+    def fake_gcloud(self):
+        gcloud = self.home / "gcloud"
+        gcloud.write_text(FAKE_GCLOUD)
+        gcloud.chmod(0o700)
+        return self.home / "gcloud.log"
+
+    def test_authorizes_cloud_shell_account_without_printing_token(self):
+        log = self.fake_gcloud()
+        output = io.StringIO()
+        with patch.dict(os.environ, PATH=str(self.home) + os.pathsep + os.environ["PATH"]), \
+             redirect_stdout(output):
+            cloudshell.authorize_google("demo-project")
+        self.assertIn("connected automatically as dev@example.com in project demo-project", output.getvalue())
+        self.assertNotIn("fake-access-token", output.getvalue())
+        self.assertIn("auth print-access-token --quiet --account=dev@example.com", log.read_text())
 
     def test_packaged_binary(self):
         assets = Path(os.environ.get("RELEASE_DIR", ROOT / "target"))
@@ -66,18 +103,15 @@ class CloudShellTest(unittest.TestCase):
         if platform.system() != "Linux" or platform.machine() != "x86_64":
             self.skipTest("Extraction passed. Running the ELF requires Linux x86_64.")
         (self.folder / "password").write_text("test-only-password")
-        gcloud = self.home / "gcloud"
-        gcloud.write_text("""#!/bin/sh
-set -eu
-test "$*" = 'compute instances list --quiet --project demo-project --format=json(name,zone,machineType,status,creationTimestamp)'
-echo '[{"name":"old","zone":"zones/demo-a","machineType":"types/e2-medium","status":"TERMINATED","creationTimestamp":"2025-01-01","metadata":"private"},
-       {"name":"new","zone":"zones/demo-b","machineType":"types/g2-standard-8","status":"RUNNING","creationTimestamp":"2026-01-01"}]'
-""")
-        gcloud.chmod(0o700)
+        log = self.fake_gcloud()
         port = free_port()
+        # Google API calls fail fast through a closed proxy port instead of leaving the runner.
+        proxy = f"http://127.0.0.1:{free_port()}"
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "cloudshell.py"), "--port", str(port)],
             env=dict(os.environ, HOME=str(self.home), GOOGLE_CLOUD_PROJECT="demo-project",
+                     HTTPS_PROXY=proxy, https_proxy=proxy, NO_PROXY="127.0.0.1,localhost",
+                     no_proxy="127.0.0.1,localhost",
                      PATH=str(self.home) + os.pathsep + os.environ["PATH"]), stdin=subprocess.DEVNULL,
         )
         self.addCleanup(stop, proc)
@@ -95,11 +129,20 @@ echo '[{"name":"old","zone":"zones/demo-a","machineType":"types/e2-medium","stat
                 with client.http.open(login, timeout=5) as response:
                     cookie = response.headers["Set-Cookie"]
                 self.assertIn("; Secure", cookie)
-                result = client.request("/api/cloud/instances?project=other-project",
-                                        headers={"Cookie": cookie.split(";")[0]})
+                session = {"Cookie": cookie.split(";")[0]}
+                result = client.request("/api/cloud/instances?project=other-project", headers=session)
                 self.assertEqual(result["project"], "demo-project")
                 self.assertEqual([v["name"] for v in result["instances"]], ["new", "old"])
                 self.assertNotIn("private", str(result))
+                # Cloud Run uses the Cloud Shell account without an OAuth client.
+                auth = client.request("/api/cloud/models", headers=session)["auth"]
+                self.assertEqual((auth["source"], auth["available"]), ("gcloud", True))
+                self.assertEqual((auth["account"], auth["project"]), ("dev@example.com", "demo-project"))
+                self.assertFalse(auth["oauth"]["configured"])
+                projects = client.request("/api/cloud/projects", headers=session)
+                self.assertEqual([p["id"] for p in projects["projects"]], ["demo-project"])
+                self.assertIn("auth print-access-token --account=dev@example.com --quiet", log.read_text())
+                self.assertNotIn("fake-access-token", json.dumps(projects))
                 return
             except URLError:
                 time.sleep(0.1)

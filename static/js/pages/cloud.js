@@ -93,7 +93,7 @@ export function cloudModels(ctx) {
     const consent = el('input', { type: 'checkbox', required: true });
     const submit = el('button', { class: 'btn primary', type: 'submit', disabled: true }, 'Buat layanan Cloud Run');
     let saving = false;
-    const project = cloudProject(previous?.project || store.get('cloud-project', ''), controller.signal, () => {
+    const project = cloudProject(previous?.project || store.get('cloud-project', '') || catalog.auth.project || '', controller.signal, () => {
       submit.disabled = saving || !project.canDeploy();
     });
     const form = el('form', { class: 'stack' },

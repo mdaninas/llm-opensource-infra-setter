@@ -20,11 +20,17 @@ export function showGoogleResult() {
 export function cloudAccess(auth, signal, refresh) {
   const oauth = auth.oauth || {};
   const hasGrant = oauth.connected || oauth.reconnect_required;
-  const attached = auth.source === 'metadata' && !hasGrant;
+  // The server reports a host identity only when no connected Google account overrides it.
+  const shell = auth.source === 'gcloud';
+  const attached = shell || auth.source === 'metadata';
   const connected = oauth.connected && !oauth.reconnect_required;
-  const title = attached ? 'Identitas server Google Cloud' : connected ? 'Akun Google terhubung' : 'Hubungkan Google Cloud';
-  const note = attached ? 'Deployment memakai service account yang terpasang pada server dashboard.'
+  const stale = oauth.reconnect_required ? ' Login Google yang tersimpan sudah kedaluwarsa dan tidak dipakai.' : '';
+  const title = shell ? 'Terhubung otomatis lewat Cloud Shell' : attached ? 'Identitas server Google Cloud'
+    : connected ? 'Akun Google terhubung' : 'Hubungkan Google Cloud';
+  const note = shell ? 'Deployment memakai akun ' + (auth.account || 'Cloud Shell') + ' yang sudah login di Cloud Shell. Tidak perlu login Google lagi.' + stale
+    : attached ? 'Deployment memakai service account yang terpasang pada server dashboard.' + stale
     : connected ? 'Akun ini digunakan bersama untuk deployment dari workspace ini.'
+    : auth.cloud_shell && !oauth.reconnect_required ? auth.message
     : oauth.reconnect_required ? 'Sesi Google telah berakhir. Hubungkan ulang akun untuk melanjutkan.'
     : oauth.env_managed && !oauth.configured ? (oauth.message || 'Konfigurasi OAuth pada server belum lengkap. Hubungi pengelola workspace.')
     : oauth.configured ? 'Masuk dengan akun yang memiliki akses ke project tujuan.'
@@ -36,7 +42,7 @@ export function cloudAccess(auth, signal, refresh) {
     actions.append(button(oauth.reconnect_required ? 'Hubungkan ulang' : 'Hubungkan akun Google', 'external', () => confirmAccount(true), 'primary'));
   if (!oauth.env_managed && !hasGrant)
     actions.append(button(oauth.configured ? 'Edit konfigurasi OAuth' : 'Siapkan login Google', 'settings', configure, oauth.configured ? 'small' : 'primary'));
-  const controls = attached
+  const controls = attached || (auth.cloud_shell && !connected)
     ? el('details', {}, el('summary', {}, 'Gunakan akun Google lain'), actions,
       oauth.env_managed && !oauth.configured ? el('p', {}, oauth.message || 'Konfigurasi OAuth pada server belum lengkap.') : null)
     : actions;
