@@ -28,8 +28,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test VM installer
+      - name: Test inventory, estimator, and VM installer
         run: |
+          node --test tests/infra.test.mjs
           bash -n install.sh
           python3 tests/install_smoke.py -v
           python3 tests/init_smoke.py -v
@@ -42,6 +43,9 @@ jobs:
             --tag "$IMAGE:sha-$GITHUB_SHA" .
           docker pull --platform linux/amd64 caddy:2-alpine
           bash deploy/package-vm.sh "$IMAGE:sha-$GITHUB_SHA"
+
+      - name: Test the standalone Cloud Shell launcher
+        run: python3 tests/cloudshell_smoke.py -v
 
       - name: Test clean installation from the packaged images
         working-directory: target
@@ -71,5 +75,5 @@ jobs:
           gh release create "vm-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "LLM Dashboard · Linux amd64 · build $GITHUB_RUN_NUMBER" \
-            --notes "Use the [one-command installer]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#install-on-a-vm) on an amd64 VM. The archive includes the dashboard and Caddy images. Commit $GITHUB_SHA." \
-            "$PACKAGE" "$PACKAGE.sha256" ../install.sh
+            --notes "Use the [Cloud Shell quickstart]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#google-cloud-quickstart) or the [VM installer]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#install-on-a-vm). Commit $GITHUB_SHA." \
+            "$PACKAGE" "$PACKAGE.sha256" ../install.sh ../cloudshell.py

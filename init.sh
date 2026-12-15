@@ -106,7 +106,7 @@ for attempt in {1..30}; do
             echo "ssh -N -L 18080:127.0.0.1:80 -o ExitOnForwardFailure=yes USER@IP_VM"
             url=http://localhost:18080
         fi
-        echo "Buka $url/#server"
+        echo "Buka $url/#instances"
         printf "Untuk melihat kata sandi di terminal pribadi, jalankan grep '^APP_PASSWORD=' %q\n" "$PWD/.env"
         exit 0
     fi

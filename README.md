@@ -1,18 +1,130 @@
 # LLM Test Dashboard
 
-Chat with language models, compare their answers side by side, and run the same tests across several models. The dashboard saves conversations, test results, and performance metrics in SQLite.
+Send one prompt to several language models, compare answers side by side, and track latency and token usage. The dashboard saves conversations and batch test results in SQLite.
 
-Run the dashboard on a CPU-only VM. From your browser, connect to a hosted provider such as Hugging Face or deploy a private model to Google Cloud Run.
+Run the dashboard directly in Google Cloud Shell for interactive use or on a CPU-only VM for longer sessions. Connect it to a hosted provider such as Hugging Face or a private Cloud Run service for inference.
 
-[Install on a VM](#install-on-a-vm) · [Try Hugging Face](#try-hugging-face) · [Deploy to Cloud Run](#deploy-to-cloud-run) · [Update](#update-and-back-up) · [Troubleshoot](#troubleshooting) · [Develop locally](#local-development)
+| Where are you starting? | Start here |
+| --- | --- |
+| Google Cloud Shell | [Run the dashboard in your current session](#google-cloud-quickstart) |
+| Planning an inference host | [Check existing VMs and estimate model requirements](#plan-infrastructure) |
+| A dedicated Compute Engine host | [Create a VM and connect over SSH](#host-on-compute-engine) |
+| An existing Debian or Ubuntu VM | [Install the release package](#install-on-a-vm) |
+| A running dashboard | [Try Hugging Face](#try-hugging-face) or [deploy a model to Cloud Run](#deploy-to-cloud-run) |
+| A local source checkout | [Run with Docker Compose or Rust](#local-development) |
+
+[Manage a dedicated VM](#reconnect-or-stop-the-vm) · [Update and back up](#update-and-back-up) · [Troubleshoot](#troubleshooting) · [Optional infrastructure](#optional-infrastructure-tools)
+
+## Google Cloud quickstart
+
+Run the dashboard **inside your current [Cloud Shell](https://console.cloud.google.com/cloudshell) session**. This path creates no Compute Engine instances or Cloud Run services. It requires no Docker daemon, nested virtualization, SSH tunnel, or firewall changes.
+
+1. At the `@cloudshell` prompt, install the [launcher](cloudshell.py) from the latest successful release. If you have already installed it, use the update command below.
+
+   ```sh
+   curl -fsSL https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download/cloudshell.py -o ~/cloudshell.py.new &&
+   mv ~/cloudshell.py.new ~/cloudshell.py &&
+   python3 ~/cloudshell.py --update
+   ```
+
+2. On the first run, choose a unique dashboard password of at least 12 characters. Type it twice. The terminal hides your input.
+3. Keep the process running. In the Cloud Shell toolbar, select **Web Preview → Preview on port 8080**. Sign in with the password you chose and click **Masuk**.
+4. [Review your VMs](#plan-infrastructure) or use **Cek spek minimum** to size a model. To send a prompt, [connect a provider](#try-hugging-face).
+
+**Update from GitHub.** Each push to `main` starts the [release workflow](https://github.com/mdaninas/llm-opensource-infra-setter/actions/workflows/package.yml). Once it succeeds, press `Ctrl+C` in the dashboard terminal and run this command. It verifies the latest published package, replaces the cached server with its embedded web interface, and starts it using your existing password and database.
+
+```sh
+python3 ~/cloudshell.py --update
+```
+
+Reload Web Preview to see the changes. During a build, the previous successful release remains available. To update the launcher itself, repeat step 1.
+
+**Restart without downloading.** In a new Cloud Shell session, run the following command and reopen [Web Preview](https://docs.cloud.google.com/shell/docs/using-web-preview).
+
+```sh
+python3 ~/cloudshell.py
+```
+
+| Task | Command or location |
+| --- | --- |
+| Use a different preview port | `python3 ~/cloudshell.py --port 8081`, then select port 8081 in Web Preview |
+| Back up the workspace | Stop the process and securely copy `~/.local/share/llm-dashboard/` including the database, secret key, and password file |
+
+The launcher verifies the release archive against its SHA-256 checksum, extracts the Linux x86_64 binary, and binds it to `127.0.0.1`. It disables power controls for the host. The login password is stored in a private file under your home directory. Anyone with access to that directory can read it.
+
+> [!NOTE]
+> Cloud Shell ends idle sessions. The dashboard goes offline when the session ends. Your files persist in a [standard Cloud Shell home directory](https://docs.cloud.google.com/shell/docs/how-cloud-shell-works) across sessions and projects, subject to [storage and inactivity limits](https://docs.cloud.google.com/shell/docs/quotas-limits). Use standard mode to keep your data. Any separately deployed resources keep their own lifecycle and billing.
+
+## Plan infrastructure
+
+### View existing VMs
+
+The dashboard opens on **Daftar VM** (VM list). It lists Compute Engine instances across zones in the selected project, newest first, including stopped machines. Search by name, zone, or machine type, filter by status, or select a VM name to inspect it in Google Cloud Console. **Segarkan** refreshes the list. This view is read-only.
+
+- In Cloud Shell, the launcher reads the [project selected in the console](https://docs.cloud.google.com/shell/docs/how-cloud-shell-works) at startup. It uses [gcloud compute instances list](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/list) under your authorized Cloud Shell account. Restart the launcher after switching projects. People signed in to this dashboard can see that inventory.
+- On other hosts, [connect Google Cloud](#connect-google-cloud) and select or enter a project. The dashboard uses the [Compute Engine aggregated list API](https://docs.cloud.google.com/compute/docs/reference/rest/v1/instances/aggregatedList). Enable the Compute Engine API and grant the selected identity `compute.instances.list`. A connection error and an empty project have separate messages.
+
+### Estimate model requirements
+
+1. Open **Cek spek minimum** (Check minimum specs) from the sidebar or **Daftar VM**. The included [Gemma 4 example](https://huggingface.co/google/gemma-4-26B-A4B-it) works offline.
+2. Paste a public Hugging Face model URL or `owner/model` and select **Baca model**. Your browser requests public model metadata and `config.json` directly from Hugging Face without sending dashboard credentials or downloading weights. For private models or unsupported formats, choose **Input manual**.
+3. Verify the **total** parameter count in billions. For a mixture of experts, include inactive experts. Adjust weight precision, context per session (prompt plus response), parallel sessions, available VRAM in GiB, and runtime reserve.
+4. Compare the estimated VRAM, CPU-only RAM, VM disk, and single-GPU machine suggestion. Select another precision to see whether the model fits. A calculation never provisions infrastructure.
+
+The estimate uses 4, 2, 1.1, or 0.6 bytes per parameter for FP32, FP16/BF16, 8-bit, or 4-bit weights. Quantization overhead varies. The [KV cache](https://huggingface.co/docs/transformers/en/kv_cache) uses 16-bit keys and values and accounts for local and full attention when the configuration describes both. Override the per-token cache size when the engine or architecture differs. The manual 128 KiB default is illustrative.
+
+Allow for runtime overhead (default 15%, at least 1 GiB), 2 GiB extra for the OS on CPU hosts, and 20 GiB of disk beyond one copy of the weights. These are planning assumptions for text inference. Validate the checkpoint format, actual free memory, throughput, and [GPU availability](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones) before spending money. The estimator does not change the available Cloud Run presets.
+
+## Host on Compute Engine
+
+Use [Cloud Shell](https://console.cloud.google.com/cloudshell) to create a Compute Engine VM and reach it through an SSH tunnel. The dashboard stays on the VM when you close the browser. You can leave inbound web ports 80 and 443 closed.
+
+> [!IMPORTANT]
+> This example creates a **billable VM** in Jakarta (`asia-southeast2-a`) with a 30 GB disk and an external IP. You need active billing, permission to enable the Compute Engine API and create a VM, and SSH access with `sudo`. The commands assume the default VPC allows SSH from Cloud Shell.
+
+### Create the VM
+
+**In Cloud Shell**, check the active project before creating resources.
+
+```sh
+gcloud config get-value project
+```
+
+If the ID is wrong, run `gcloud config set project YOUR_PROJECT_ID` with your project ID. If you already have a running VM named `llm-dashboard` in this zone, [connect to it](#connect-over-ssh).
+
+```sh
+gcloud services enable compute.googleapis.com &&
+gcloud compute instances create llm-dashboard \
+  --zone=asia-southeast2-a \
+  --machine-type=e2-medium \
+  --image-family=debian-12 \
+  --image-project=debian-cloud \
+  --boot-disk-size=30GB \
+  --boot-disk-type=pd-balanced \
+  --no-service-account \
+  --no-scopes
+```
+
+Wait for `RUNNING`. This VM has no attached service account. For your first chat, you can [use a Hugging Face token](#try-hugging-face). To deploy models to Cloud Run later, [connect a Google account](#connect-google-cloud) or attach a service account with the required permissions.
+
+### Connect over SSH
+
+**In Cloud Shell**, open an [SSH session](https://docs.cloud.google.com/sdk/gcloud/reference/compute/ssh) that forwards port 8080 in Cloud Shell to port 80 on the VM.
+
+```sh
+gcloud compute ssh llm-dashboard --zone=asia-southeast2-a \
+  -- -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:80
+```
+
+On the first connection, follow the prompts to create an SSH key. Once the prompt changes from `@cloudshell` to `@llm-dashboard`, you're on the VM. **Keep this session open** and run the installer below. If the dashboard is already installed, [open Web Preview](#cloud-shell-web-preview).
 
 ## Install on a VM
 
-Use an **Ubuntu or Debian x86_64 (amd64) VM** with systemd, SSH, `sudo`, `curl`, and internet access. Run the installer as your regular SSH user. You can skip Git, Rust, and registry login.
+The installer supports **Ubuntu or Debian x86_64 (amd64)** with systemd, SSH, `sudo`, `curl`, and internet access. Run it as your regular SSH user. You don't need Git, Rust, or a registry login.
 
 ### 1. Download and install
 
-**On the VM**, paste this single line for private access. For a public domain, use the HTTPS option below instead.
+**On the VM**, run this command for private access, including Cloud Shell Web Preview. If you have a public domain, use the HTTPS option below instead.
 
 ```bash
 setup=$(curl -fsSL https://github.com/mdaninas/llm-opensource-infra-setter/releases/latest/download/install.sh) && bash -c "$setup"
@@ -54,15 +166,35 @@ bash llm-dashboard/init.sh
 
 ### 2. Open the dashboard
 
-**Public HTTPS** — Open the HTTPS address printed by the installer, then [sign in](#3-sign-in).
+Once the installer prints a URL, follow the instructions for [Cloud Shell](#cloud-shell-web-preview), [a local SSH tunnel](#ssh-from-your-own-computer), or [a public domain](#public-https).
 
-**Private SSH access (default)** — The dashboard listens only on the VM's loopback interface. Run the following command **on your own computer**. Replace `USER` and `VM_IP` with the SSH username and address you use to reach the VM.
+#### Cloud Shell Web Preview
+
+The [Cloud Shell SSH command](#connect-over-ssh) already opened the tunnel. Skip the installer's `localhost:18080` instructions. **On the VM**, let Caddy accept the preview hostname while keeping the web ports bound to the VM's loopback address.
+
+```bash
+cd ~/llm-dashboard &&
+sudo env CADDY_SITE=:80 CADDY_BIND=127.0.0.1 \
+  docker compose up -d --no-deps caddy
+```
+
+In the **Cloud Shell toolbar**, click **Web Preview → Preview on port 8080**. [Web Preview](https://docs.cloud.google.com/shell/docs/using-web-preview) opens a new browser tab through your Google account. Return to the SSH terminal to [get your password](#3-sign-in).
+
+The command overrides Caddy's hostname for the running container and leaves `.env` unchanged. Repeat it after running the installer or `init.sh` again. Keep `CADDY_SITE=http://localhost` in `.env` for private installs.
+
+#### SSH from your own computer
+
+If you connected directly from your computer, run this command **in a local terminal**. Replace `USER` and `VM_IP` with the SSH username and address you use to reach the VM.
 
 ```bash
 ssh -N -L 18080:127.0.0.1:80 -o ExitOnForwardFailure=yes USER@VM_IP
 ```
 
-Keep the tunnel open and visit [http://localhost:18080](http://localhost:18080/#server) in your browser.
+Keep the tunnel open and visit [http://localhost:18080](http://localhost:18080/#instances) in your browser.
+
+#### Public HTTPS
+
+Open the HTTPS address printed by the installer. You can close the SSH session after retrieving your password.
 
 ### 3. Sign in
 
@@ -75,6 +207,18 @@ grep '^APP_PASSWORD=' ~/llm-dashboard/.env
 Copy the value after `=` into the password field and select **Masuk** (Sign in). Save the password in a password manager. The guide uses the Indonesian button names you will see on screen, with English translations.
 
 **Choose your first model.** [Hugging Face](#try-hugging-face) is the shortest path if you already have a token. Choose [Cloud Run](#deploy-to-cloud-run) to run a model in your own Google Cloud project. Installing the dashboard alone creates no Cloud Run services.
+
+### Reconnect or stop the VM
+
+For a [dedicated Compute Engine host](#host-on-compute-engine), run these commands **in Cloud Shell** with the same project selected. If your prompt still shows `@llm-dashboard`, type `exit` to close the tunnel and return to Cloud Shell. **Closing SSH leaves the VM running.**
+
+| Goal | What to do |
+| --- | --- |
+| Reopen a running dashboard | [Reconnect over SSH](#connect-over-ssh), then select **Web Preview → Preview on port 8080**. |
+| Stop the VM | `gcloud compute instances stop llm-dashboard --zone=asia-southeast2-a` |
+| Start it again | `gcloud compute instances start llm-dashboard --zone=asia-southeast2-a`, then reconnect over SSH and open Web Preview. |
+
+The containers restart automatically and reuse the saved data. [Disk charges continue while the VM is stopped](https://docs.cloud.google.com/compute/docs/instances/stop-start-instance). Any Cloud Run services you deployed are independent of the VM.
 
 ## Try Hugging Face
 
@@ -137,6 +281,8 @@ The dashboard saves deployment status in SQLite and resumes monitoring after a r
 
 | Page | What you can do |
 | --- | --- |
+| **Daftar VM** | Inspect existing Compute Engine instances and their power states. |
+| **Cek spek minimum** | Estimate memory and disk requirements before deployment. |
 | **Chat** | Stream a response and review saved messages, settings, and metrics. Choose a vision-capable model before attaching an image. |
 | **Arena** | Send one prompt to several models and pick the best answer. |
 | **Uji batch** (Batch tests) | Run a test suite, review automatic checks, score answers, and export a CSV. |
@@ -144,6 +290,8 @@ The dashboard saves deployment status in SQLite and resumes monitoring after a r
 | **Server & VM** | Monitor resource usage, manage deployments, and configure optional VM power controls. |
 
 ## Update and back up
+
+These steps apply to the VM package. For a dashboard running directly in Cloud Shell, use the [Cloud Shell update and backup instructions](#google-cloud-quickstart).
 
 **Install a newer release.** Back up your data, then rerun the [one-line command](#1-download-and-install) as the same SSH user. It reuses your existing `.env`, access settings, password, and Docker volumes. The installer stops if `~/llm-dashboard` contains a source checkout.
 
@@ -163,6 +311,10 @@ COOKIE_SECURE=true
 
 | Problem | What to check |
 | --- | --- |
+| Direct Cloud Shell preview is unavailable | In a second Cloud Shell tab, run `curl -fsS http://127.0.0.1:8080/api/health`. Look for `"ok":true`. If the session ended, restart the launcher. If another app uses port 8080, use `--port 8081` and preview that port. |
+| SSH fails just after VM creation | Wait for Debian to finish booting, then retry. For connection diagnostics, run `gcloud compute ssh llm-dashboard --zone=asia-southeast2-a --troubleshoot` in Cloud Shell. |
+| VM preview is blank or unreachable | Check that the [SSH tunnel](#connect-over-ssh) is open and the preview port is 8080. On the VM, run `curl -fsS http://localhost/api/health`. If it returns `"ok":true`, repeat the [Caddy command for Web Preview](#cloud-shell-web-preview). |
+| SSH cannot forward port 8080 | Change `127.0.0.1:8080` to `127.0.0.1:8081` in the SSH command and choose port 8081 in Web Preview. Leave the VM destination at `127.0.0.1:80`. |
 | `curl: command not found` | Run `sudo apt-get update && sudo apt-get install -y curl ca-certificates`, then retry the installer. |
 | The checksum fails | Download the archive and its matching `.sha256` file from the same [release](https://github.com/mdaninas/llm-opensource-infra-setter/releases) and verify again before extracting. |
 | The installer reports a missing `images.tar` | Choose the asset named `llm-dashboard-linux-amd64.tar.gz`. GitHub's *Source code* archives only contain source files. |
@@ -208,9 +360,11 @@ cargo build --locked --bin llm-dashboard --example mock_llm
 python tests/api_smoke.py
 python tests/install_smoke.py
 python tests/init_smoke.py
+python tests/cloudshell_smoke.py
+node --test tests/infra.test.mjs
 ```
 
-Use Python 3. The API tests start temporary dashboard and mock model processes. The installer tests use Bash and temporary directories. They also check the Compose configuration when the Docker CLI is available. On Windows, set `BASH_EXE` to the path of Git Bash.
+Use Python 3. The API tests start temporary dashboard and mock model processes. The installer tests use Bash and temporary directories. They also check the Compose configuration when the Docker CLI is available. On Windows, set `BASH_EXE` to the path of Git Bash. The Cloud Shell test requires a VM release archive and checksum in `target/` and runs the extracted server on Linux x86_64.
 
 ### How releases work
 
@@ -224,7 +378,7 @@ Each push to `main` runs the [package workflow](.github/workflows/package.yml). 
 These tools require the full source checkout. Expand only the sections you need.
 
 <details>
-<summary>Create a Compute Engine VM with the Google Cloud CLI</summary>
+<summary>Create a Compute Engine VM with a static IP, public HTTPS ports, and power controls</summary>
 
 Run the following commands from an operator machine with Bash and the Google Cloud CLI. Replace `your-project-id` with a project that has active billing. Your account needs permission to create VMs, external IPs, firewall rules, service accounts, and custom roles. **These commands create billable resources.**
 

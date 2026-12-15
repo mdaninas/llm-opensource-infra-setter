@@ -128,12 +128,15 @@ def check_api(api, mock, legacy, password):
     call = api.request
     call("/api/providers", status=401)
     call("/api/cloud/models", status=401)
+    call("/api/cloud/instances", status=401)
     assert call("/api/auth/status")["enabled"]
     call("/api/auth/login", "POST", {"password": "invalid"}, status=401)
     call("/api/auth/login", "POST", {"password": password})
     assert call("/api/auth/status")["authenticated"]
 
     cloud = call("/api/cloud/models")
+    call("/api/cloud/instances?project=1234", status=400)
+    call("/api/cloud/instances", status=403, headers={"Origin": "https://other.example"})
     check_oauth(api)
     assert cloud["deployments"] == [] and "asia-southeast2" in cloud["regions"]
     assert any(m["id"] == "qwen2.5:0.5b" for m in cloud["presets"])

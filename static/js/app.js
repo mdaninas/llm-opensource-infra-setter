@@ -15,14 +15,18 @@ import { chatPage, clearChatDrafts, discardChatDraft } from './pages/chat.js';
 import { arenaPage } from './pages/arena.js';
 import { batchPage } from './pages/batch.js';
 import { providerPage, metricsPage, serverPage } from './pages/admin.js';
+import { specsPage } from './pages/specs.js';
+import { instancesPage } from './pages/instances.js';
 
 const root = document.querySelector('#app');
 const nav = [
+  ['instances', 'Daftar VM', 'monitor'],
   ['chat', 'Chat', 'chat'],
   ['arena', 'Arena', 'arena'],
   ['batch', 'Uji batch', 'batch'],
   ['metrics', 'Metrik', 'metrics'],
   ['providers', 'Provider', 'provider'],
+  ['specs', 'Cek spek minimum', 'gpu'],
   ['server', 'Server & VM', 'server'],
   ['settings', 'Pengaturan', 'settings']
 ];
@@ -69,7 +73,7 @@ systemTheme.addEventListener('change', () => theme());
 const current = () => {
   const [page, id] = location.hash.slice(1).split('/');
   return {
-    page: nav.some(([key]) => key === page) ? page : 'chat',
+    page: nav.some(([key]) => key === page) ? page : 'instances',
     id: id ? decodeURIComponent(id) : ''
   };
 };
@@ -104,7 +108,7 @@ narrowScreen.addEventListener('change', () => setDrawer(false));
 function newChat() {
   closeNav();
   discardChatDraft();
-  if (location.hash === '#chat' || !location.hash) {
+  if (location.hash === '#chat') {
     navigate();
   } else {
     location.hash = 'chat';
@@ -113,7 +117,7 @@ function newChat() {
 function brand() {
   return el(
     'a',
-    { class: 'brand', href: '#chat', 'aria-label': 'LLM Dashboard' },
+    { class: 'brand', href: '#instances', 'aria-label': 'LLM Dashboard' },
     el('span', { class: 'brand-mark' }, icon('brand', 21)),
     el('span', {}, 'LLM', el('span', { class: 'brand-sub' }, ' Dashboard'))
   );
@@ -175,7 +179,7 @@ async function fetchProviders() {
 }
 function renderVm(vm) {
   if (!banner || !vmLabel) return;
-  const state = vm.on_gce
+  const state = vm.cloud_shell ? 'Cloud Shell' : vm.on_gce
     ? vm.fake
       ? 'Simulasi VM'
       : vm.status || 'Compute Engine'
@@ -289,11 +293,13 @@ async function renderPage() {
     if (page === 'settings') view.replaceChildren(...settingsPage().filter(Boolean));
     else
       await {
+        instances: instancesPage,
         chat: chatPage,
         arena: arenaPage,
         batch: batchPage,
         metrics: metricsPage,
         providers: providerPage,
+        specs: specsPage,
         server: serverPage
       }[page](view, ctx);
   } catch (err) {
@@ -343,8 +349,8 @@ function shell() {
       )
     );
   sidebar.append(
-    navLinks(nav.slice(0, 4), 'Ruang kerja'),
-    navLinks(nav.slice(4), 'Konfigurasi')
+    navLinks(nav.slice(0, 5), 'Ruang kerja'),
+    navLinks(nav.slice(5), 'Konfigurasi')
   );
   sidebar.addEventListener('click', (event) => {
     const link = event.target.closest('a');

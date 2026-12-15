@@ -11,6 +11,7 @@ mod config;
 mod db;
 mod evals;
 mod gcp;
+mod instances;
 mod providers;
 mod system;
 

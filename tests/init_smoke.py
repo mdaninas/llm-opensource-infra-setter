@@ -76,7 +76,7 @@ echo '{"ok":true,"status":"ok"}'
         self.assertIn("CADDY_BIND=127.0.0.1", config)
         self.assertIn("COOKIE_SECURE=false", config)
         self.assertIn("ssh -N -L 18080:127.0.0.1:80", output)
-        self.assertIn("http://localhost:18080/#server", output)
+        self.assertIn("http://localhost:18080/#instances", output)
         with self.env.open("a") as f:
             f.write("\n# user setting\nOTHER=$(touch should-not-run)\n")
         saved = self.env.read_bytes()
@@ -101,7 +101,7 @@ echo '{"ok":true,"status":"ok"}'
         self.assertIn("CADDY_BIND=0.0.0.0", config)
         self.assertIn("COOKIE_SECURE=true", config)
         (self.vm / "fail-build").unlink()
-        self.assertIn("https://llm.example.org/#server", self.run_init())
+        self.assertIn("https://llm.example.org/#instances", self.run_init())
         self.assertEqual(config, self.env.read_text())
         probes = (self.vm / "curl.log").read_text().splitlines()
         self.assertEqual(len(probes), 2)

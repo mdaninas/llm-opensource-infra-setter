@@ -597,9 +597,9 @@ export async function serverPage(view, ctx) {
           'div',
           { class: 'section-head' },
           el('h2', {}, value.fake ? 'Compute Engine · Simulasi' : 'Compute Engine'),
-          mark(value.on_gce ? value.status : 'Server lokal')
+          mark(value.cloud_shell ? 'Cloud Shell' : value.on_gce ? value.status : 'Server lokal')
         ),
-        value.on_gce ? facts : empty('Dashboard berjalan di luar Compute Engine.'),
+        value.on_gce ? facts : el('a', { href: '#instances' }, 'Lihat daftar VM Compute Engine'),
         value.on_gce && !value.power_enabled
           ? el('p', { class: 'muted' }, 'Kontrol daya dinonaktifkan di server.')
           : null,
@@ -686,6 +686,7 @@ export async function serverPage(view, ctx) {
     heading(
       'Server & VM',
       'Deploy model ke Google Cloud dan pantau server dashboard.',
+      el('a', { href: '#specs', class: 'btn' }, icon('gpu'), 'Cek spek minimum'),
       button('Segarkan', 'refresh', () => guarded(refresh))
     ),
     cloudModels(ctx),

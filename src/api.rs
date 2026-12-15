@@ -85,6 +85,7 @@ pub fn router() -> Router<Shared> {
         .route("/api/cloud/oauth/disconnect", post(crate::cloud_oauth::disconnect))
         .route("/oauth/google/callback", get(crate::cloud_oauth::callback))
         .route("/api/cloud/projects", get(crate::cloud_projects::list))
+        .route("/api/cloud/instances", get(crate::instances::list))
         .route("/api/cloud/projects/{project}/setup", get(crate::cloud_projects::setup))
         .route("/api/cloud/projects/{project}/enable", post(crate::cloud_projects::enable))
         .route("/api/cloud/models/{id}", axum::routing::delete(crate::cloud_run::remove))
@@ -439,7 +440,11 @@ async fn snapshot(State(st): State<Shared>) -> Json<Value> {
 }
 
 async fn vm(State(st): State<Shared>) -> Json<Value> {
-    let mut data = st.gcp.status().await;
+    let mut data = if crate::instances::shell_project().is_some() {
+        json!({"on_gce":false, "cloud_shell":true})
+    } else {
+        st.gcp.status().await
+    };
     data["autostop"] = gcp::autostop_state(&st);
     data["power_enabled"] = json!(st.cfg.gcp_enable_power);
     data["starter_url"] = json!(st.cfg.starter_url);
