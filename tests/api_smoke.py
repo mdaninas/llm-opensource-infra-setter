@@ -146,6 +146,13 @@ def check_api(api, mock, legacy, password):
     call("/api/cloud/models", "POST", deployment, status=400)
     call("/api/cloud/models", "POST", {**deployment, "confirm": True, "model": "invalid"}, status=400)
     call("/api/cloud/models", "POST", deployment, status=403, headers={"Origin": "https://other.example"})
+    # A proxy such as Cloud Shell Web Preview can rewrite Host, so the browser's Sec-Fetch-Site decides.
+    proxied = {"Origin": "https://8080-cs-preview.cloudshell.dev", "Sec-Fetch-Site": "same-origin"}
+    for path, body in [("/api/cloud/models", deployment), ("/api/cloud/projects/smoke-test/enable", {"confirm": False})]:
+        response = call(path, "POST", body, status=400, headers=proxied)
+        assert "Konfirmasikan" in response["error"]
+        for site in ("same-site", "cross-site", "none"):
+            call(path, "POST", body, status=403, headers={**proxied, "Sec-Fetch-Site": site})
     assert not any(p["id"] in ("demo-lokal", "ollama") for p in call("/api/providers"))
 
     provider = {

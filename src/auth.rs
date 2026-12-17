@@ -81,6 +81,34 @@ fn local_host(host: &str) -> bool {
     })
 }
 
+fn cloud_origin_allowed(headers: &HeaderMap, host: &str, bind: &str) -> bool {
+    // Web Preview can rewrite Host. Browsers set Fetch Metadata themselves.
+    // Other previews can be same-site, so only trust same-origin.
+    match headers.get("sec-fetch-site") {
+        Some(site) if site == "same-origin" => return true,
+        Some(site) if site != "none" => return false,
+        _ => {}
+    }
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    // If the proxy strips Fetch Metadata, match only this session's preview URL.
+    if crate::instances::in_cloud_shell()
+        && let Ok(web_host) = std::env::var("WEB_HOST")
+        && let Ok(addr) = bind.parse::<SocketAddr>()
+        && origin.eq_ignore_ascii_case(&format!("https://{}-{web_host}", addr.port()))
+    {
+        return true;
+    }
+    origin.parse::<axum::http::Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.authority().is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
+    })
+}
+
 /// Middleware: semua /api/* wajib login, kecuali /api/auth/* dan /api/health.
 pub async fn require_auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
@@ -97,14 +125,7 @@ pub async fn require_auth(State(st): State<Shared>, req: Request, next: Next) ->
         if !cloud_access_enabled(&st) {
             return AppError(StatusCode::FORBIDDEN, "Atur APP_PASSWORD untuk provisioning dari jaringan.".into()).into_response();
         }
-        let origin_ok = req.headers().get("origin").is_none_or(|value| {
-            value.to_str().ok().and_then(|s| s.parse::<axum::http::Uri>().ok()).is_some_and(|uri| {
-                matches!(uri.scheme_str(), Some("http" | "https"))
-                    && uri.authority().is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
-            })
-        });
-        let cross_site = req.headers().get("sec-fetch-site").is_some_and(|site| site == "cross-site");
-        if !origin_ok || cross_site {
+        if !cloud_origin_allowed(req.headers(), host, &st.cfg.bind) {
             return AppError(StatusCode::FORBIDDEN, "Buka provisioning dari dashboard ini.".into()).into_response();
         }
     }

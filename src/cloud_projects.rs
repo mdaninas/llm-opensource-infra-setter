@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
 const RESOURCE: &str = "https://cloudresourcemanager.googleapis.com";
-const USAGE: &str = "https://serviceusage.googleapis.com/v1/projects";
+const USAGE: &str = "https://serviceusage.googleapis.com/v1";
 const RUN: &str = "run.googleapis.com";
 const IAM: &str = "iamcredentials.googleapis.com";
 
@@ -219,7 +219,7 @@ async fn service_enabled(
 ) -> ApiResult<bool> {
     let data = google_json(
         st.http
-            .get(format!("{USAGE}/{number}/services/{service}"))
+            .get(format!("{USAGE}/projects/{number}/services/{service}"))
             .header("x-goog-user-project", number),
         access,
     )
@@ -285,6 +285,60 @@ pub struct Enable {
     confirm: bool,
 }
 
+async fn activate_services(
+    http: &reqwest::Client,
+    root: &str,
+    number: &str,
+    access: &str,
+    apis: &[&str],
+) -> ApiResult<bool> {
+    let base = format!("{root}/projects/{number}/services");
+    let request = match apis {
+        [] => return Ok(true),
+        [service] => http.post(format!("{base}/{service}:enable")).body(""),
+        _ => http.post(format!("{base}:batchEnable")).json(&json!({"serviceIds":apis})),
+    };
+    let mut op = google_json(request.header("x-goog-user-project", number), access)
+        .await
+        .map_err(|mut err| {
+            if err.0 == StatusCode::FORBIDDEN {
+                err.1.push_str(" Periksa izin serviceusage.services.enable pada project ini.");
+            }
+            err
+        })?;
+    // Google can accept the POST but report failure later. Check the operation
+    // briefly, then let the dashboard keep checking service state without re-POSTing.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(error) = op.get("error").filter(|v| v.is_object()) {
+            return Err(bad(error["message"].as_str().unwrap_or("Aktivasi API gagal.")));
+        }
+        if op["done"] == true {
+            return Ok(true);
+        }
+        let Some(id) = op["name"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("operations/"))
+            .filter(|s| !matches!(*s, "" | "." | "..")
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')))
+        else {
+            return Ok(false);
+        };
+        let poll = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            google_json(
+                http.get(format!("{root}/operations/{id}"))
+                    .header("x-goog-user-project", number),
+                access,
+            ).await
+        };
+        match tokio::time::timeout_at(deadline, poll).await {
+            Ok(Ok(status)) => op = status,
+            _ => return Ok(false),
+        }
+    }
+}
+
 pub async fn enable(
     State(st): State<Shared>,
     Path(project): Path<String>,
@@ -297,7 +351,6 @@ pub async fn enable(
     let (access, oauth) = credentials(&st).await?;
     let number = project_number(&st, &project, &access, !oauth).await?;
     let mut info = inspect(&st, &project, &number, &access, oauth).await;
-    // batchEnable is idempotent for APIs that were already active.
     let mut apis = Vec::new();
     if info["run_enabled"] != true {
         apis.push(RUN);
@@ -309,21 +362,7 @@ pub async fn enable(
         info["pending"] = json!(false);
         return Ok(Json(info));
     }
-    let url = format!("{USAGE}/{number}/services:batchEnable");
-    let op = google_json(
-        st.http
-            .post(url)
-            .header("x-goog-user-project", &number)
-            .json(&json!({"serviceIds":apis})),
-        &access,
-    )
-    .await?;
-    if op["error"].is_object() {
-        return Err(bad(op["error"]["message"]
-            .as_str()
-            .unwrap_or("Aktivasi API gagal.")));
-    }
-    if op["done"] == true {
+    if activate_services(&st.http, USAGE, &number, &access, &apis).await? {
         info = inspect(&st, &project, &number, &access, oauth).await;
     }
     info["pending"] = json!(info["run_enabled"] != true || (oauth && info["iam_enabled"] != true));
@@ -338,6 +377,37 @@ pub async fn enable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn activation_uses_single_or_batch_and_reports_operation_failures() {
+        use axum::{Router, http::HeaderMap, routing::{get, post}};
+        let server = Router::new()
+            .route("/projects/123/services/run.googleapis.com:enable", post(
+                |headers: HeaderMap, body: String| async move {
+                    assert!(body.is_empty());
+                    assert_eq!(headers["authorization"], "Bearer mock");
+                    assert_eq!(headers["x-goog-user-project"], "123");
+                    Json(json!({"name":"operations/acf.p2-enable-1"}))
+                },
+            ))
+            .route("/operations/acf.p2-enable-1", get(|| async {
+                Json(json!({"done":true,"error":{"message":"Activation denied"}}))
+            }))
+            .route("/projects/123/services:batchEnable", post(
+                |Json(body): Json<Value>| async move {
+                    assert_eq!(body, json!({"serviceIds":[RUN,IAM]}));
+                    Json(json!({"done":true}))
+                },
+            ));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", socket.local_addr().unwrap());
+        let handle = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = activate_services(&http, &root, "123", "mock", &[RUN]).await.unwrap_err();
+        assert_eq!(err.1, "Activation denied");
+        assert!(activate_services(&http, &root, "123", "mock", &[RUN, IAM]).await.unwrap());
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn google_auth_failure_preserves_dashboard_session() {
         use axum::{Router, routing::get};

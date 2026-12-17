@@ -248,9 +248,15 @@ fn service_body(model: &str, owner: &str, id: &str) -> Value {
 
 struct GoogleError {
     code: u16,
+    service_disabled: bool,
     message: String,
 }
 impl GoogleError {
+    fn awaiting_activation(&self, row: &Value) -> bool {
+        self.service_disabled && row["status"] == "creating" && text(row, "uid").is_empty()
+            && row["created_at"].as_f64().is_some_and(|t| db::now() - t < 120.0)
+    }
+
     fn retry_on_next_check(&self, row: &Value) -> bool {
         matches!(self.code, 0 | 408 | 409 | 412 | 429 | 500..=599)
             || (matches!(self.code, 401 | 403)
@@ -265,11 +271,13 @@ async fn google(req: reqwest::RequestBuilder, token: &str) -> Result<Value, Goog
         .await
         .map_err(|e| GoogleError {
             code: 0,
+            service_disabled: false,
             message: format!("Koneksi ke Google Cloud gagal: {e}"),
         })?;
     let code = resp.status();
     let body = resp.json::<Value>().await.map_err(|_| GoogleError {
         code: code.as_u16(),
+        service_disabled: false,
         message: format!("Google Cloud mengirim respons tidak valid (HTTP {code})."),
     })?;
     if code.is_success() {
@@ -278,11 +286,11 @@ async fn google(req: reqwest::RequestBuilder, token: &str) -> Result<Value, Goog
     let detail = body["error"]["message"]
         .as_str()
         .unwrap_or("Permintaan ditolak.");
-    let hint = if body["error"]["details"]
+    let service_disabled = body["error"]["details"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|v| v["reason"] == "SERVICE_DISABLED"))
-    {
-        " Aktifkan Cloud Run Admin API (run.googleapis.com) pada project tujuan."
+        .is_some_and(|a| a.iter().any(|v| v["reason"] == "SERVICE_DISABLED"));
+    let hint = if service_disabled {
+        " Klik Coba lagi untuk memeriksa aktivasi Cloud Run API di dashboard."
     } else if code == StatusCode::FORBIDDEN {
         " Periksa akses Cloud Run pada project dan izin menggunakan service account runtime."
     } else if code == StatusCode::UNAUTHORIZED {
@@ -292,6 +300,7 @@ async fn google(req: reqwest::RequestBuilder, token: &str) -> Result<Value, Goog
     };
     Err(GoogleError {
         code: code.as_u16(),
+        service_disabled,
         message: format!(
             "Google Cloud ({}): {}{}",
             code.as_u16(),
@@ -522,6 +531,10 @@ async fn reconcile(
 }
 
 fn record_remote_error(db: &db::Db, row: &Value, err: &GoogleError) -> rusqlite::Result<()> {
+    // Service Usage can report ENABLED before the Cloud Run endpoint sees it.
+    if err.awaiting_activation(row) {
+        return state(db, row, "creating", "Menunggu aktivasi Cloud Run API. Dashboard akan mencoba lagi otomatis.", "");
+    }
     let status = if err.retry_on_next_check(row) {
         text(row, "status")
     } else {
@@ -545,13 +558,16 @@ async fn sync_and_schedule(
         Ok(token) => reconcile(&st.db, &st.http, RUN, &row, owner, token).await,
         Err(message) => Err(SyncError::Remote(GoogleError {
             code: 0,
+            service_disabled: false,
             message: message.clone(),
         })),
     };
     let mut delay = if row["status"] == "ready" { 90.0 } else { 6.0 };
     match result {
         Err(SyncError::Remote(err)) => {
-            if matches!(err.code, 0 | 401 | 403 | 429) {
+            if err.awaiting_activation(&row) {
+                delay = 10.0;
+            } else if matches!(err.code, 0 | 401 | 403 | 429) {
                 delay = 90.0;
             }
             record_remote_error(&st.db, &row, &err)?;
@@ -686,11 +702,28 @@ mod tests {
             .unwrap()
     }
     #[test]
+    fn new_deployment_waits_briefly_for_api_propagation() {
+        let (db, row) = fixture();
+        let id = text(&row, "id");
+        let disabled = GoogleError {
+            code: 403,
+            service_disabled: true,
+            message: "API belum aktif".into(),
+        };
+        let mut pending = lookup(&db, id).unwrap();
+        record_remote_error(&db, &pending, &disabled).unwrap();
+        assert_eq!(lookup(&db, id).unwrap()["status"], "creating");
+        pending["created_at"] = json!(db::now() - 121.0);
+        record_remote_error(&db, &pending, &disabled).unwrap();
+        assert_eq!(lookup(&db, id).unwrap()["status"], "failed");
+    }
+    #[test]
     fn iam_errors_allow_setup_retry_and_preserve_existing_services() {
         let (db, row) = fixture();
         let id = text(&row, "id");
         let denied = GoogleError {
             code: 403,
+            service_disabled: false,
             message: "Periksa IAM".into(),
         };
         record_remote_error(&db, &lookup(&db, id).unwrap(), &denied).unwrap();

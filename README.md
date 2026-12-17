@@ -276,8 +276,8 @@ To choose specific accounts, set `CLOUD_RUN_SERVICE_ACCOUNT` for the model and `
 ### Create and test a service
 
 1. Click **Deploy model** and select a project. To enter one manually, choose **Masukkan Project ID lain…** and use a project ID such as `team-models-123`. The numeric project number will fail validation.
-2. Review the billing and API checks. If prompted, select **Aktifkan API yang diperlukan** (Enable required APIs), then **Ya, aktifkan API** (Confirm). OAuth calls also need the IAM Service Account Credentials API.
-3. Choose a region, service name, and model. Review the resources and cost confirmation, then click **Buat layanan Cloud Run** (Create Cloud Run service).
+2. Review the billing and API checks. If prompted, select **Aktifkan API yang diperlukan** (Enable required APIs), then **Ya, aktifkan API** (Confirm). OAuth calls also need the IAM Service Account Credentials API. Keep the dialog open while the dashboard checks activation automatically. If the check times out, select **Periksa lagi**. If Google denies activation, check the account's [project permissions](#google-cloud-permissions).
+3. Once **Cloud Run API aktif** appears, choose a region, service name, and model. Review the resources and cost confirmation, then click **Buat layanan Cloud Run** (Create Cloud Run service). If the new API setting takes time to reach Cloud Run, the dashboard retries for up to two minutes.
 4. Wait for **Siap** (Ready), then select **Pakai di Chat** (Use in Chat). The first reply can take a few minutes because a new instance downloads the model weights.
 
 The dashboard saves deployment status in SQLite and resumes monitoring after a restart. **Disconnecting Google leaves deployed services running.** To remove a service, click **Hapus** (Delete), enter its exact name, and confirm with **Hapus deployment** (Delete deployment).

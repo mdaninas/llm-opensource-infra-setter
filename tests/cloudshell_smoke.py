@@ -109,7 +109,7 @@ class CloudShellTest(unittest.TestCase):
         proxy = f"http://127.0.0.1:{free_port()}"
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "cloudshell.py"), "--port", str(port)],
-            env=dict(os.environ, HOME=str(self.home), GOOGLE_CLOUD_PROJECT="demo-project",
+            env=dict(os.environ, HOME=str(self.home), GOOGLE_CLOUD_PROJECT="demo-project", WEB_HOST="cs-test.cloudshell.dev",
                      HTTPS_PROXY=proxy, https_proxy=proxy, NO_PROXY="127.0.0.1,localhost",
                      no_proxy="127.0.0.1,localhost",
                      PATH=str(self.home) + os.pathsep + os.environ["PATH"]), stdin=subprocess.DEVNULL,
@@ -130,6 +130,17 @@ class CloudShellTest(unittest.TestCase):
                     cookie = response.headers["Set-Cookie"]
                 self.assertIn("; Secure", cookie)
                 session = {"Cookie": cookie.split(";")[0]}
+                preview = {**session, "Origin": f"https://{port}-cs-test.cloudshell.dev"}
+                for path in ("/api/cloud/projects/demo-project/enable", "/api/cloud/models"):
+                    body = {"confirm": False, "project": "demo-project", "region": "asia-southeast2",
+                            "model": "qwen2.5:0.5b", "service": "test-model"}
+                    for headers in (preview, {**preview, "Sec-Fetch-Site": "same-origin"}):
+                        error = client.request(path, "POST", body, status=400, headers=headers)
+                        self.assertIn("Konfirmasikan", error["error"])
+                    for extra in ({"Origin": f"https://{port}-other.cloudshell.dev"},
+                                  {"Origin": f"https://{port+1}-cs-test.cloudshell.dev"},
+                                  {"Sec-Fetch-Site": "same-site"}, {"Sec-Fetch-Site": "cross-site"}):
+                        client.request(path, "POST", body, status=403, headers={**preview, **extra})
                 result = client.request("/api/cloud/instances?project=other-project", headers=session)
                 self.assertEqual(result["project"], "demo-project")
                 self.assertEqual([v["name"] for v in result["instances"]], ["new", "old"])

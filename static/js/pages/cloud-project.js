@@ -2,6 +2,8 @@ import { api, button, el, field, group, httpLink, idPath, opt } from '../ui.js';
 
 const projectId = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const manualOption = '@manual';
+const needsActivation = data => data.run_enabled !== true || data.iam_enabled === false ||
+  (Boolean(data.invoker) && data.iam_enabled !== true);
 
 export function cloudProject(initial, signal, changed) {
   const picker = el('select', { disabled: true, 'aria-label': 'Project Google Cloud' }, opt('', 'Memuat project…'));
@@ -63,19 +65,35 @@ export function cloudProject(initial, signal, changed) {
     try {
       const data = await api('/cloud/projects/' + idPath(value()) + '/setup', { signal });
       if (!active(version)) return;
-      setup = data;
-      draw(version);
-      if (attempts > 0 && (setup.run_enabled === false || setup.iam_enabled === false)) {
-        attempts--;
-        timer = setTimeout(() => check(version), 5000);
-      } else attempts = 0;
+      showStatus(version, data);
     } catch (err) {
       if (!active(version)) return;
+      if (attempts > 0) {
+        showStatus(version, { ...setup, message: err.message });
+        return;
+      }
       result.replaceChildren(el('p', {}, 'Pemeriksaan project gagal. ' + err.message),
         group(button('Periksa lagi', 'refresh', selectProject, 'small'),
           consoleLink('apis/dashboard', 'Periksa API di Console')));
       // A caller can hold deployment permissions without Service Usage read access.
       setAllowed(!setup || (setup.billing_enabled !== false && setup.run_enabled !== false && setup.iam_enabled !== false));
+    }
+  }
+  function showStatus(version, data) {
+    setup = data;
+    const waiting = attempts > 0 && needsActivation(data);
+    if (waiting && --attempts > 0) {
+      result.replaceChildren(el('p', {}, 'Menunggu Google Cloud mengaktifkan API… Status diperiksa otomatis setiap 5 detik.'),
+        data.message ? el('p', { class: 'muted' }, data.message) : null);
+      setAllowed(false);
+      timer = setTimeout(() => check(version), 5000);
+      return;
+    }
+    attempts = 0;
+    draw(version);
+    if (waiting) {
+      setAllowed(false);
+      result.prepend(el('p', { class: 'inline-error' }, 'Aktivasi belum terkonfirmasi. Klik Periksa lagi untuk memperbarui status.'));
     }
   }
   function draw(version) {
@@ -90,9 +108,8 @@ export function cloudProject(initial, signal, changed) {
         group(button('Ya, aktifkan API', 'check', () => enable(version), 'small primary'),
           button('Kembali', null, () => draw(version), 'small')));
     }, 'small');
-    if (run === false || iam === false) actions.append(activate);
+    if (needsActivation(setup)) actions.append(activate);
     if (billing !== true) actions.append(consoleLink('billing/linkedaccount', 'Buka Billing'));
-    if (run !== true) actions.append(consoleLink('apis/library/run.googleapis.com', 'Buka Cloud Run API'));
     actions.append(button('Periksa lagi', 'refresh', selectProject, 'small'));
     const access = el('details', {},
       el('summary', {}, 'Izin akses project'),
@@ -100,6 +117,7 @@ export function cloudProject(initial, signal, changed) {
       setup.invoker ? el('p', {}, 'Untuk chat, beri akun Google izin Service Account OpenID Connect Identity Token Creator pada ',
         el('code', {}, setup.invoker), '. Beri service account tersebut akses Cloud Run Invoker pada layanan.') : null,
       group(consoleLink('iam-admin/iam', 'Kelola IAM'), consoleLink('iam-admin/serviceaccounts', 'Lihat service account')));
+    if (run !== true) access.append(consoleLink('apis/library/run.googleapis.com', 'Buka Cloud Run API'));
     result.replaceChildren(el('p', {}, summary.join(' · ')), setup.message ? el('p', { class: 'muted' }, setup.message) : '',
       actions, access);
     setAllowed(billing !== false && run !== false && iam !== false);
@@ -112,10 +130,10 @@ export function cloudProject(initial, signal, changed) {
     result.textContent = 'Mengaktifkan API pada project ' + id + '…';
     setAllowed(false);
     try {
-      await api('/cloud/projects/' + idPath(id) + '/enable', { method: 'POST', body: { confirm: true }, signal });
+      const data = await api('/cloud/projects/' + idPath(id) + '/enable', { method: 'POST', body: { confirm: true }, signal });
       if (!active(requestVersion)) return;
-      attempts = 12;
-      await check(requestVersion);
+      attempts = data.pending ? 25 : 0;
+      showStatus(requestVersion, data);
     } catch (err) {
       if (!active(requestVersion)) return;
       draw(requestVersion);
