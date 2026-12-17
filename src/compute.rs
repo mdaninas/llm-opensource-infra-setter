@@ -1,0 +1,879 @@
+//! Cloud Shell managed Compute Engine hosts. Only the dashboard worker changes resources.
+use crate::{
+    ApiResult, AppError, Shared, bad, cloud_auth::HostIdentity, cloud_projects, db, instances,
+    not_found,
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashMap, process::Stdio, time::Duration};
+use tokio::{
+    process::{Child, Command},
+    sync::Mutex,
+    time::{sleep, timeout},
+};
+
+const BASE: &str = "https://compute.googleapis.com/compute/v1/projects";
+const PUBLIC: &str = "SELECT id,project,name,zone,machine,disk,model,status,message,created_at,
+    uid!='' AS provisioned, CASE WHEN status='ready' THEN 'gcp-vm-'||id END AS provider_id FROM vm_models";
+const MODELS: &[(&str, f64, u32)] = &[
+    ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 0.50, 2),
+    ("Qwen/Qwen2.5-1.5B-Instruct-GGUF", 1.55, 2),
+    ("Qwen/Qwen2.5-3B-Instruct-GGUF", 3.1, 2),
+    ("bartowski/Qwen2.5-7B-Instruct-GGUF", 7.62, 4),
+];
+const REGIONS: &[(&str, &str, f64)] = &[
+    ("asia-southeast2", "Jakarta", 0.0901),
+    ("asia-southeast1", "Singapura", 0.0827),
+    ("us-central1", "Iowa", 0.0670),
+];
+const CPUS: &[u32] = &[2, 4, 8, 16];
+type Reply = ApiResult<Json<Value>>;
+pub type Tunnels = Mutex<HashMap<String, (Child, u16)>>;
+
+fn schema(db: &db::Db) -> rusqlite::Result<()> {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS vm_models (
+        id TEXT PRIMARY KEY, project TEXT NOT NULL, account TEXT NOT NULL, name TEXT NOT NULL,
+        zone TEXT NOT NULL, machine TEXT NOT NULL, disk INTEGER NOT NULL, model TEXT NOT NULL,
+        secret TEXT NOT NULL, uid TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'creating',
+        action TEXT NOT NULL DEFAULT 'create', message TEXT NOT NULL DEFAULT '',
+        touched INTEGER NOT NULL DEFAULT 0, stage_since REAL NOT NULL DEFAULT 0,
+        rev INTEGER NOT NULL DEFAULT 0, next REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL,
+        UNIQUE(project,zone,name))",
+        [],
+    )?;
+    db.exec("CREATE TRIGGER IF NOT EXISTS vm_provider AFTER UPDATE OF status ON vm_models
+        WHEN NEW.status='ready' BEGIN
+        INSERT INTO providers(id,name,base_url,models,enabled,builtin,created_at)
+        VALUES('gcp-vm-'||NEW.id,'VM · '||NEW.name,'iap://'||NEW.name||'/v1',NEW.model,1,1,NEW.created_at)
+        ON CONFLICT(id) DO UPDATE SET enabled=1 WHERE providers.builtin=1; END", [])?;
+    db.exec(
+        "CREATE TRIGGER IF NOT EXISTS vm_pause AFTER UPDATE OF status ON vm_models
+        WHEN NEW.status!='ready' BEGIN UPDATE providers SET enabled=0
+        WHERE id='gcp-vm-'||NEW.id AND builtin=1; END",
+        [],
+    )?;
+    db.exec(
+        "CREATE TRIGGER IF NOT EXISTS vm_remove AFTER DELETE ON vm_models
+        BEGIN DELETE FROM providers WHERE id='gcp-vm-'||OLD.id AND builtin=1; END",
+        [],
+    )?;
+    Ok(())
+}
+
+fn s<'a>(r: &'a Value, key: &str) -> &'a str {
+    r[key].as_str().unwrap_or_default()
+}
+fn host_error() -> AppError {
+    bad("Jalankan dashboard dengan login di Cloud Shell pada project dan akun pembuat VM.")
+}
+async fn identity(st: &Shared) -> ApiResult<(String, String)> {
+    let project = instances::shell_project()
+        .filter(|_| st.cfg.auth_enabled())
+        .ok_or_else(host_error)?;
+    let Some(HostIdentity::Gcloud(account)) = st.cloud_auth.host().await else {
+        return Err(host_error());
+    };
+    Ok((project, account))
+}
+async fn authorize(st: &Shared, row: &Value) -> ApiResult<()> {
+    let (project, account) = identity(st).await?;
+    if row["project"] != project || row["account"] != account {
+        return Err(host_error());
+    }
+    Ok(())
+}
+
+pub async fn list(State(st): State<Shared>) -> Reply {
+    let host = identity(&st).await.ok();
+    let rows = st.db.query(
+        &format!("{PUBLIC} WHERE project=? AND account=? ORDER BY created_at DESC"),
+        params![host.as_ref().map(|a| &a.0), host.as_ref().map(|a| &a.1)],
+    )?;
+    Ok(Json(json!({
+        "project": host.as_ref().map(|a| &a.0), "account": host.as_ref().map(|a| &a.1),
+        "deployments": rows, "cpus": CPUS,
+        "models": MODELS.iter().map(|(id,params,min)| json!({"id":id,"params":params,"min":min})).collect::<Vec<_>>(),
+        "regions": REGIONS.iter().map(|(id,name,rate)| json!({"id":id,"name":name,"rate":rate})).collect::<Vec<_>>()
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct Create {
+    project: String,
+    name: String,
+    zone: String,
+    cpu: u32,
+    disk: u32,
+    model: String,
+    confirm: bool,
+}
+fn validate(input: &Create) -> ApiResult<()> {
+    if !input.confirm {
+        return Err(bad("Konfirmasikan pembuatan VM, aktivasi API, dan biaya."));
+    }
+    if !cloud_projects::valid_project(&input.project)
+        || !regex::Regex::new(r"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
+            .unwrap()
+            .is_match(&input.name)
+    {
+        return Err(bad("Project atau nama VM tidak valid."));
+    }
+    let Some((region, zone)) = input.zone.rsplit_once('-') else {
+        return Err(bad("Zona tidak valid."));
+    };
+    if !REGIONS.iter().any(|r| r.0 == region) || !matches!(zone, "a" | "b" | "c") {
+        return Err(bad("Zona tidak tersedia."));
+    }
+    let (_, _, min) = MODELS
+        .iter()
+        .find(|m| m.0 == input.model)
+        .ok_or_else(|| bad("Pilih model GGUF dari katalog."))?;
+    if !CPUS.contains(&input.cpu) || input.cpu < *min || !(30..=200).contains(&input.disk) {
+        return Err(bad("Periksa ukuran CPU dan disk VM."));
+    }
+    Ok(())
+}
+
+fn enqueue(db: &db::Db, input: &Create, account: &str) -> ApiResult<Value> {
+    let id = db::new_id();
+    let count = db.exec(
+        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
+        params![
+            id,
+            input.project,
+            account,
+            input.name,
+            input.zone,
+            format!("e2-standard-{}", input.cpu),
+            input.disk,
+            format!("hf.co/{}:Q4_K_M", input.model),
+            hex::encode(rand::random::<[u8; 32]>()),
+            db::now()
+        ],
+    )?;
+    if count == 0 {
+        return Err(bad("Nama VM sudah terdaftar di zona ini."));
+    }
+    db.query_one(&format!("{PUBLIC} WHERE id=?"), [&id])?
+        .ok_or_else(|| not_found("VM tidak ditemukan."))
+}
+pub async fn create(State(st): State<Shared>, Json(input): Json<Create>) -> Reply {
+    validate(&input)?;
+    let (project, account) = identity(&st).await?;
+    if input.project != project {
+        return Err(host_error());
+    }
+    enqueue(&st.db, &input, &account).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct Confirm {
+    confirm: bool,
+    name: String,
+}
+fn lookup(db: &db::Db, id: &str) -> ApiResult<Value> {
+    db.query_one("SELECT * FROM vm_models WHERE id=?", [id])?
+        .ok_or_else(|| not_found("VM tidak ditemukan."))
+}
+fn queue_action(db: &db::Db, row: &Value, action: &str, input: Confirm) -> ApiResult<()> {
+    if !input.confirm || input.name != row["name"] {
+        return Err(bad("Konfirmasikan nama VM."));
+    }
+    let status = s(row, "status");
+    let (action, next) = match action {
+        "delete" if status != "deleting" => ("delete", "deleting"),
+        "start" if status == "stopped" => ("start", "starting"),
+        "stop"
+            if !s(row, "uid").is_empty()
+                && !matches!(status, "stopped" | "stopping" | "deleting") =>
+        {
+            ("stop", "stopping")
+        }
+        "retry" if status == "failed" && row["action"] == "create" => ("create", "creating"),
+        "retry" if status == "failed" => ("watch", "checking"),
+        _ => return Err(bad("Aksi tidak tersedia untuk status ini.")),
+    };
+    if db.exec("UPDATE vm_models SET action=?,status=?,message='',rev=rev+1,next=0,stage_since=0 WHERE id=? AND rev=? AND status=?",
+        params![action,next,s(row,"id"),row["rev"].as_i64(),status])? == 0 {
+        return Err(bad("Status VM berubah. Segarkan halaman."));
+    }
+    Ok(())
+}
+pub async fn action(
+    State(st): State<Shared>,
+    Path((id, action)): Path<(String, String)>,
+    Json(input): Json<Confirm>,
+) -> Reply {
+    let row = lookup(&st.db, &id)?;
+    authorize(&st, &row).await?;
+    queue_action(&st.db, &row, &action, input)?;
+    Ok(Json(json!({"queued":true})))
+}
+
+fn gcloud(row: &Value, args: &[&str]) -> Command {
+    let mut cmd = Command::new("gcloud");
+    cmd.args(args)
+        .arg(format!("--project={}", s(row, "project")))
+        .arg(format!("--account={}", s(row, "account")))
+        .args(["--quiet", "--format=none"])
+        .env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+async fn run(row: &Value, args: &[&str]) -> ApiResult<()> {
+    let output = timeout(Duration::from_secs(300), gcloud(row, args).output())
+        .await
+        .map_err(|_| bad("Google Cloud belum merespons. Periksa status VM sebelum mencoba lagi."))?
+        .map_err(|_| bad("gcloud tidak tersedia."))?;
+    if !output.status.success() {
+        let message =
+            String::from_utf8_lossy(&output.stderr).replace(s(row, "secret"), "[redacted]");
+        return Err(bad(message.chars().take(800).collect::<String>()));
+    }
+    Ok(())
+}
+fn compute_url(row: &Value) -> String {
+    format!(
+        "{BASE}/{}/zones/{}/instances/{}",
+        s(row, "project"),
+        s(row, "zone"),
+        s(row, "name")
+    )
+}
+async fn read(st: &Shared, url: String) -> ApiResult<Option<Value>> {
+    let token = st.cloud_auth.token(None).await.map_err(bad)?;
+    match cloud_projects::google_json(st.http.get(url), &token).await {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.0 == StatusCode::NOT_FOUND => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn owned(row: &Value, vm: &Value) -> bool {
+    vm["labels"]["llmd-vm"] == row["id"]
+        && !s(vm, "id").is_empty()
+        && (s(row, "uid").is_empty() || vm["id"] == row["uid"])
+}
+async fn firewall(st: &Shared, row: &Value, remove: bool) -> ApiResult<()> {
+    let tag = format!("llmd-{}", s(row, "id"));
+    let rule = read(
+        st,
+        format!("{BASE}/{}/global/firewalls/{tag}", s(row, "project")),
+    )
+    .await?;
+    if let Some(rule) = rule {
+        if rule["targetTags"] != json!([tag]) || rule["description"] != tag {
+            return Err(bad("Aturan firewall ini bukan milik deployment."));
+        }
+        if remove {
+            run(row, &["compute", "firewall-rules", "delete", &tag]).await?;
+        }
+    } else if !remove {
+        run(
+            row,
+            &[
+                "compute",
+                "firewall-rules",
+                "create",
+                &tag,
+                "--network=default",
+                "--direction=INGRESS",
+                "--allow=tcp:11435",
+                "--source-ranges=35.235.240.0/20",
+                &format!("--target-tags={tag}"),
+                &format!("--description={tag}"),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn startup(row: &Value) -> String {
+    include_str!("vm-startup.sh")
+        .replace("@MODEL@", s(row, "model"))
+        .replace("@KEY@", s(row, "secret"))
+        .replace("@IMAGE@", crate::cloud_run::IMAGE)
+}
+async fn provision(st: &Shared, row: &Value) -> ApiResult<()> {
+    let id = s(row, "id");
+    let file = st
+        .cfg
+        .data_dir
+        .join(format!("startup-{id}-{}.sh", db::new_id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    options
+        .open(&file)
+        .and_then(|mut f| f.write_all(startup(row).as_bytes()))
+        .map_err(|_| bad("Tidak dapat menyiapkan skrip VM."))?;
+    let result = run(
+        row,
+        &[
+            "compute",
+            "instances",
+            "create",
+            s(row, "name"),
+            &format!("--zone={}", s(row, "zone")),
+            &format!("--machine-type={}", s(row, "machine")),
+            "--image-project=debian-cloud",
+            "--image-family=debian-12",
+            "--network=default",
+            "--no-service-account",
+            "--no-scopes",
+            "--boot-disk-type=pd-balanced",
+            "--boot-disk-auto-delete",
+            &format!("--boot-disk-size={}GB", row["disk"]),
+            &format!("--labels=llmd-vm={id}"),
+            &format!("--tags=llmd-{id}"),
+            "--metadata=enable-guest-attributes=TRUE,block-project-ssh-keys=TRUE",
+            &format!("--metadata-from-file=startup-script={}", file.display()),
+        ],
+    )
+    .await;
+    let _ = std::fs::remove_file(file);
+    result
+}
+
+// Only gcloud can open the forward. Never accept a provider URL from a VM or browser.
+async fn forward(st: &Shared, row: &Value) -> ApiResult<u16> {
+    let id = s(row, "id");
+    let mut tunnels = st.tunnels.lock().await;
+    if let Some((child, port)) = tunnels.get_mut(id)
+        && matches!(child.try_wait(), Ok(None))
+    {
+        return Ok(*port);
+    }
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| bad("Port IAP tidak tersedia."))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|_| bad("Port IAP tidak tersedia."))?;
+    drop(listener);
+    let mut child = gcloud(
+        row,
+        &[
+            "compute",
+            "start-iap-tunnel",
+            s(row, "name"),
+            "11435",
+            &format!("--zone={}", s(row, "zone")),
+            &format!("--local-host-port={addr}"),
+        ],
+    )
+    .stderr(Stdio::null())
+    .spawn()
+    .map_err(|_| bad("Gagal menjalankan tunnel IAP."))?;
+    for _ in 0..80 {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            tunnels.insert(id.into(), (child, addr.port()));
+            return Ok(addr.port());
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    Err(bad(
+        "Tunnel IAP gagal. Periksa izin IAP-secured Tunnel User dan akses firewall IAP ke port 11435.",
+    ))
+}
+fn local_request(
+    port: u16,
+    row: &Value,
+    method: reqwest::Method,
+    path: &str,
+) -> ApiResult<reqwest::RequestBuilder> {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|_| bad("Klien IAP gagal."))?;
+    Ok(http
+        .request(method, format!("http://127.0.0.1:{port}/v1{path}"))
+        .bearer_auth(s(row, "secret")))
+}
+pub async fn request(
+    st: &Shared,
+    id: &str,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder, String> {
+    let row = lookup(&st.db, id).map_err(|e| e.1)?;
+    authorize(st, &row).await.map_err(|e| e.1)?;
+    if row["status"] != "ready" || !matches!(path, "/models" | "/chat/completions") {
+        return Err("VM belum siap.".into());
+    }
+    let port = forward(st, &row).await.map_err(|e| e.1)?;
+    local_request(port, &row, method, path).map_err(|e| e.1)
+}
+
+fn progress(
+    db: &db::Db,
+    row: &Value,
+    action: &str,
+    status: &str,
+    message: &str,
+    delay: f64,
+) -> ApiResult<()> {
+    db.exec(
+        "UPDATE vm_models SET action=?, status=?,message=?,next=?,
+         stage_since=CASE WHEN stage_since=0 OR status!=? THEN ? ELSE stage_since END
+         WHERE id=? AND rev=?",
+        params![
+            action,
+            status,
+            message,
+            db::now() + delay,
+            status,
+            db::now(),
+            s(row, "id"),
+            row["rev"].as_i64()
+        ],
+    )?;
+    Ok(())
+}
+
+async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
+    authorize(st, row).await?;
+    let db = &st.db;
+    let id = s(row, "id");
+    let name = s(row, "name");
+    let zone = format!("--zone={}", s(row, "zone"));
+    let action = s(row, "action");
+    let url = compute_url(row);
+    // No infrastructure was requested if validation or API activation failed.
+    if action == "delete" && row["touched"] == 0 && s(row, "uid").is_empty() {
+        db.exec(
+            "DELETE FROM vm_models WHERE id=? AND action='delete' AND touched=0",
+            [id],
+        )?;
+        return Ok(());
+    }
+    if action == "create" {
+        progress(
+            db,
+            row,
+            "create",
+            "creating",
+            "Memeriksa Compute Engine API dan IAP API…",
+            0.0,
+        )?;
+        run(
+            row,
+            &[
+                "services",
+                "enable",
+                "compute.googleapis.com",
+                "iap.googleapis.com",
+            ],
+        )
+        .await?;
+        if lookup(db, id)?["rev"] != row["rev"] {
+            return Ok(());
+        }
+    }
+    let inspect = || read(st, format!("{url}?fields=id,status,labels"));
+    let mut result = inspect().await;
+    if action == "create" {
+        // Service enablement can take time to propagate to Compute.
+        for seconds in [3, 6, 12] {
+            if !matches!(&result,Err(e) if e.0 == StatusCode::FORBIDDEN) {
+                break;
+            }
+            sleep(Duration::from_secs(seconds)).await;
+            if lookup(db, id)?["rev"] != row["rev"] {
+                return Ok(());
+            }
+            result = inspect().await;
+        }
+    }
+    let vm = result?;
+    if let Some(ref instance) = vm {
+        if !owned(row, instance) {
+            if action == "delete" && s(row, "uid").is_empty() {
+                // A name collision must never let us remove somebody else's VM.
+                firewall(st, row, true).await?;
+                db.exec("DELETE FROM vm_models WHERE id=? AND action='delete'", [id])?;
+                return Ok(());
+            }
+            return Err(bad(
+                "Nama dipakai VM lain atau label/ID berubah. VM tersebut tidak disentuh.",
+            ));
+        }
+        db.exec(
+            "UPDATE vm_models SET uid=? WHERE id=? AND uid=''",
+            params![s(instance, "id"), id],
+        )?;
+    }
+    if action == "delete" {
+        st.tunnels.lock().await.remove(id);
+        if vm.is_some() {
+            run(
+                row,
+                &[
+                    "compute",
+                    "instances",
+                    "delete",
+                    name,
+                    &zone,
+                    "--delete-disks=boot",
+                ],
+            )
+            .await?;
+        }
+        firewall(st, row, true).await?;
+        db.exec("DELETE FROM vm_models WHERE id=? AND action='delete'", [id])?;
+        return Ok(());
+    }
+    if action == "create" && vm.is_none() && s(row, "uid").is_empty() {
+        if db.exec(
+            "UPDATE vm_models SET touched=1 WHERE id=? AND rev=?",
+            params![id, row["rev"].as_i64()],
+        )? == 0
+        {
+            return Ok(());
+        }
+        progress(
+            db,
+            row,
+            "create",
+            "creating",
+            "Menyiapkan akses privat IAP…",
+            0.0,
+        )?;
+        firewall(st, row, false).await?;
+        if lookup(db, id)?["rev"] != row["rev"] {
+            return Ok(());
+        }
+        progress(
+            db,
+            row,
+            "create",
+            "creating",
+            "Membuat VM Compute Engine…",
+            0.0,
+        )?;
+        provision(st, row).await?;
+        return progress(db, row, "watch", "creating", "Menunggu VM menyala…", 2.0);
+    }
+    let vm =
+        vm.ok_or_else(|| bad("VM tidak ditemukan. Hapus catatan untuk membersihkan aturan IAP."))?;
+    let state = s(&vm, "status");
+    if action == "stop" && !matches!(state, "TERMINATED" | "STOPPING") {
+        st.tunnels.lock().await.remove(id);
+        run(row, &["compute", "instances", "stop", name, &zone]).await?;
+        return progress(
+            db,
+            row,
+            "watch",
+            "stopped",
+            "Disk tetap tersimpan dan ditagih.",
+            60.0,
+        );
+    }
+    if action == "start" && state == "TERMINATED" {
+        run(row, &["compute", "instances", "start", name, &zone]).await?;
+        return progress(
+            db,
+            row,
+            "watch",
+            "starting",
+            "Menunggu server inferensi…",
+            5.0,
+        );
+    }
+    if state != "RUNNING" {
+        st.tunnels.lock().await.remove(id);
+        return match state {
+            "TERMINATED" => progress(
+                db,
+                row,
+                "watch",
+                "stopped",
+                "Disk tetap tersimpan dan ditagih.",
+                60.0,
+            ),
+            "STOPPING" => progress(db, row, "watch", "stopping", state, 5.0),
+            _ => progress(db, row, "watch", "creating", state, 5.0),
+        };
+    }
+
+    let attrs = read(
+        st,
+        format!("{url}/getGuestAttributes?queryPath=llmd%2Fstage"),
+    )
+    .await?;
+    let stage = attrs
+        .as_ref()
+        .and_then(|a| a["queryValue"]["items"].as_array())
+        .and_then(|arr| arr.iter().find(|item| item["key"] == "stage"))
+        .and_then(|item| item["value"].as_str())
+        .unwrap_or("");
+    let since = row["stage_since"].as_f64().unwrap_or_default();
+    if since > 0.0
+        && (stage == row["status"] || (stage.is_empty() && row["status"] == "installing"))
+        && matches!(stage, "" | "installing" | "starting" | "downloading")
+        && db::now() - since
+            > if stage == "downloading" {
+                2100.0
+            } else {
+                1200.0
+            }
+    {
+        return Err(bad(
+            "Tahap startup terlalu lama. Periksa guest attributes atau matikan dan nyalakan VM untuk mengulang instalasi.",
+        ));
+    }
+    match stage {
+        "ready" => {
+            let port = forward(st, row).await?;
+            let response = local_request(port, row, reqwest::Method::GET, "/models")?
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await;
+            let mut found = false;
+            if let Ok(response) = response
+                && response.status().is_success()
+                && let Ok(data) = response.json::<Value>().await
+            {
+                found = data["data"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|m| s(m, "id").eq_ignore_ascii_case(s(row, "model")))
+                });
+            }
+            if found {
+                progress(db, row, "watch", "ready", "Terhubung melalui IAP.", 45.0)
+            } else {
+                st.tunnels.lock().await.remove(id);
+                Err(bad(
+                    "Model terpasang tetapi koneksi inferensi IAP belum siap. Coba lagi.",
+                ))
+            }
+        }
+        "installing" | "downloading" | "starting" => progress(db, row, "watch", stage, "", 5.0),
+        "failed-installing" => Err(bad(
+            "Instalasi Docker atau Ollama gagal. Periksa akses internet VM.",
+        )),
+        "failed-downloading" => Err(bad(
+            "Unduhan model GGUF gagal. Periksa jaringan dan ruang disk.",
+        )),
+        "failed-starting" => Err(bad("Model gagal dimuat. Periksa kapasitas RAM VM.")),
+        _ => progress(
+            db,
+            row,
+            "watch",
+            "installing",
+            "Menunggu skrip startup VM…",
+            5.0,
+        ),
+    }
+}
+pub fn init(st: &Shared) -> rusqlite::Result<()> {
+    schema(&st.db)?;
+    st.db.exec(
+        "UPDATE vm_models SET status='checking',next=0 WHERE status='ready'",
+        [],
+    )?;
+    if instances::in_cloud_shell() && st.cfg.auth_enabled() {
+        tokio::spawn(worker(st.clone()));
+    }
+    Ok(())
+}
+async fn worker(st: Shared) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut busy = std::collections::HashSet::new();
+    loop {
+        while let Some(result) = tasks.try_join_next() {
+            if let Ok(id) = result {
+                busy.remove(&id);
+            }
+        }
+        if let Ok((project, account)) = identity(&st).await {
+            let rows = st.db.query("SELECT * FROM vm_models WHERE next<=? AND project=? AND account=? AND status!='failed' ORDER BY next",
+                params![db::now(),project,account]);
+            match rows {
+                Ok(rows) => {
+                    for row in rows {
+                        if tasks.len() >= 4 {
+                            break;
+                        }
+                        let id = s(&row, "id").to_owned();
+                        if !busy.insert(id.clone()) {
+                            continue;
+                        }
+                        let st = st.clone();
+                        tasks.spawn(async move {
+                            if let Err(e) = step(&st, &row).await {
+                                st.tunnels.lock().await.remove(&id);
+                                let _ =
+                                    progress(&st.db, &row, s(&row, "action"), "failed", &e.1, 0.0);
+                            }
+                            id
+                        });
+                    }
+                }
+                Err(e) => tracing::warn!("VM queue: {e}"),
+            }
+        }
+        sleep(Duration::from_secs(3)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn input() -> Create {
+        Create {
+            project: "sandbox-project".into(),
+            name: "llm-test".into(),
+            zone: "asia-southeast2-a".into(),
+            cpu: 2,
+            disk: 30,
+            model: MODELS[0].0.into(),
+            confirm: true,
+        }
+    }
+    fn fixture() -> (db::Db, Value) {
+        let db = db::Db::open(std::path::Path::new(":memory:")).unwrap();
+        schema(&db).unwrap();
+        let public = enqueue(&db, &input(), "dev@example.com").unwrap();
+        assert_eq!(public["status"], "creating");
+        assert!(public.get("secret").is_none() && public.get("account").is_none());
+        let row = lookup(&db, s(&public, "id")).unwrap();
+        (db, row)
+    }
+    #[test]
+    fn validate_before_provisioning() {
+        assert!(validate(&input()).is_ok());
+        for invalid in [
+            Create {
+                confirm: false,
+                ..input()
+            },
+            Create { disk: 0, ..input() },
+            Create {
+                name: "--flags".into(),
+                ..input()
+            },
+            Create {
+                zone: "other-a".into(),
+                ..input()
+            },
+            Create {
+                model: "model; command".into(),
+                ..input()
+            },
+            Create {
+                model: MODELS[3].0.into(),
+                ..input()
+            },
+        ] {
+            assert!(validate(&invalid).is_err());
+        }
+    }
+    #[test]
+    fn startup_and_identity_are_scoped_to_the_deployment() {
+        let (db, mut row) = fixture();
+        assert!(enqueue(&db, &input(), "dev@example.com").is_err());
+        let script = startup(&row);
+        assert!(script.contains("hf.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M"));
+        assert!(script.contains("127.0.0.1:11434") && script.contains("35.235.240.0/20"));
+        assert!(script.contains(s(&row, "secret")) && !script.contains("@IMAGE@"));
+        let vm = json!({"id":"123","labels":{"llmd-vm":row["id"]}});
+        assert!(owned(&row, &vm));
+        assert!(!owned(&row, &json!({"id":"123","labels":{}})));
+        row["uid"] = json!("456");
+        assert!(!owned(&row, &vm));
+    }
+    #[test]
+    fn provider_tracks_lifecycle_and_stale_checks_cannot_override_actions() {
+        let (db, row) = fixture();
+        let id = s(&row, "id");
+        db.exec("UPDATE vm_models SET uid='123'", []).unwrap();
+        let confirm = || Confirm {
+            name: "llm-test".into(),
+            confirm: true,
+        };
+        let enabled = || {
+            db.query_one(
+                "SELECT enabled FROM providers WHERE id=?",
+                [format!("gcp-vm-{id}")],
+            )
+            .unwrap()
+            .map(|r| r["enabled"].clone())
+        };
+        assert_eq!(enabled(), None);
+        progress(&db, &row, "watch", "ready", "", 0.0).unwrap();
+        let ready = lookup(&db, id).unwrap();
+        assert_eq!(enabled(), Some(json!(1)));
+        assert!(
+            queue_action(
+                &db,
+                &ready,
+                "delete",
+                Confirm {
+                    name: "wrong".into(),
+                    confirm: true
+                }
+            )
+            .is_err()
+        );
+        queue_action(&db, &ready, "stop", confirm()).unwrap();
+        progress(&db, &ready, "watch", "ready", "", 0.0).unwrap();
+        assert_eq!(lookup(&db, id).unwrap()["status"], "stopping");
+        assert_eq!(enabled(), Some(json!(0)));
+        progress(&db, &lookup(&db, id).unwrap(), "watch", "stopped", "", 0.0).unwrap();
+        queue_action(&db, &lookup(&db, id).unwrap(), "start", confirm()).unwrap();
+        progress(&db, &lookup(&db, id).unwrap(), "watch", "ready", "", 0.0).unwrap();
+        assert_eq!(enabled(), Some(json!(1)));
+        queue_action(&db, &lookup(&db, id).unwrap(), "delete", confirm()).unwrap();
+        assert_eq!(enabled(), Some(json!(0)));
+        db.exec("DELETE FROM vm_models WHERE id=? AND action='delete'", [id])
+            .unwrap();
+        assert_eq!(enabled(), None);
+    }
+    #[tokio::test]
+    async fn inference_uses_only_loopback_with_dedicated_authorization() {
+        use axum::{Router, http::HeaderMap, routing::post};
+        let (_, row) = fixture();
+        let key = format!("Bearer {}", s(&row, "secret"));
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], key);
+                "inference-ok"
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let reply = local_request(port, &row, reqwest::Method::POST, "/chat/completions")
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(reply, "inference-ok");
+        handle.abort();
+    }
+}

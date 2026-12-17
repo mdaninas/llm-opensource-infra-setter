@@ -80,6 +80,8 @@ pub fn router() -> Router<Shared> {
         .route("/api/runs", get(metrics::runs).delete(metrics::clear_runs))
         .route("/api/system", get(snapshot))
         .route("/api/cloud/models", get(crate::cloud_run::list).post(crate::cloud_run::create))
+        .route("/api/cloud/vms", get(crate::compute::list).post(crate::compute::create))
+        .route("/api/cloud/vms/{id}/{action}", post(crate::compute::action))
         .route("/api/cloud/oauth/configure", post(crate::cloud_oauth::configure))
         .route("/api/cloud/oauth/start", post(crate::cloud_oauth::start))
         .route("/api/cloud/oauth/disconnect", post(crate::cloud_oauth::disconnect))
@@ -280,7 +282,7 @@ async fn create_provider(State(st): State<Shared>, Json(mut input): Json<Provide
     {
         return Err(bad("ID provider tidak valid"));
     }
-    if id.starts_with("gcp-run-") || matches!(id.as_str(), "huggingface" | "vllm" | "ollama" | "openai") {
+    if id.starts_with("gcp-run-") || id.starts_with("gcp-vm-") || matches!(id.as_str(), "huggingface" | "vllm" | "ollama" | "openai") {
         return Err(bad("ID ini khusus provider bawaan"));
     }
     let mut p = providers::Provider {
@@ -314,7 +316,7 @@ async fn update_provider(
     Json(input): Json<ProviderInput>,
 ) -> Reply {
     let mut p = provider(&st, &id)?;
-    if p.is_cloud_run() {
+    if p.is_managed() {
         return Err(bad("Kelola layanan ini melalui halaman Server & VM."));
     }
     edit_provider(&mut p, input)?;
@@ -324,7 +326,7 @@ async fn update_provider(
 
 async fn delete_provider(State(st): State<Shared>, Path(id): Path<String>) -> Reply {
     let p = provider(&st, &id)?;
-    if p.is_cloud_run() {
+    if p.is_managed() {
         return Err(bad("Hapus deployment melalui halaman Server & VM."));
     }
     if p.builtin {
@@ -339,7 +341,7 @@ async fn delete_provider(State(st): State<Shared>, Path(id): Path<String>) -> Re
 
 async fn models(State(st): State<Shared>, Path(id): Path<String>) -> Reply {
     let p = provider(&st, &id)?;
-    if p.is_cloud_run() {
+    if p.is_managed() {
         // The managed service serves a single preset. Opening a picker should not wake it.
         return Ok(Json(json!({"models":p.models,"remote_count":0,"error":null})));
     }

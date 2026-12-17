@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const RUN: &str = "https://run.googleapis.com/v2";
 // Official ollama/ollama 0.40.19, Linux AMD64 platform digest.
-const IMAGE: &str = "docker.io/ollama/ollama@sha256:937b59fe25ffdcc9da5bb392243d72f18b2b8e5ddfdd7a29f015ef8e79fb5ba3";
+pub const IMAGE: &str = "docker.io/ollama/ollama@sha256:937b59fe25ffdcc9da5bb392243d72f18b2b8e5ddfdd7a29f015ef8e79fb5ba3";
 const PRESETS: &[(&str, &str)] = &[
     ("qwen2.5:0.5b", "Qwen2.5 0.5B"),
     ("smollm2:360m", "SmolLM2 360M"),

@@ -221,6 +221,11 @@
 .cloud-row > .actions {
   margin-top: 4px;
 }
+.cloud-row progress {
+  width: 100%;
+  height: 7px;
+  accent-color: var(--accent);
+}
 .cloud-spec p {
   margin: 5px 0 0;
 }

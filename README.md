@@ -8,6 +8,7 @@ Run the dashboard directly in Google Cloud Shell for interactive use or on a CPU
 | --- | --- |
 | Google Cloud Shell | [Run the dashboard in your current session](#google-cloud-quickstart) |
 | Planning an inference host | [Check existing VMs and estimate model requirements](#plan-infrastructure) |
+| Run a model on a new Compute Engine VM | [Create and manage an inference VM from the dashboard](#deploy-a-model-to-compute-engine) |
 | A dedicated Compute Engine host | [Create a VM and connect over SSH](#host-on-compute-engine) |
 | An existing Debian or Ubuntu VM | [Install the release package](#install-on-a-vm) |
 | A running dashboard | [Try Hugging Face](#try-hugging-face) or [deploy a model to Cloud Run](#deploy-to-cloud-run) |
@@ -60,7 +61,7 @@ The launcher verifies the release archive against its SHA-256 checksum, extracts
 
 ### View existing VMs
 
-The dashboard opens on **Daftar VM** (VM list). It lists Compute Engine instances across zones in the selected project, newest first, including stopped machines. Search by name, zone, or machine type, filter by status, or select a VM name to inspect it in Google Cloud Console. **Segarkan** refreshes the list. This view is read-only.
+The dashboard opens on **Daftar VM** (VM list). The inventory table lists Compute Engine instances across zones in the selected project, newest first, including stopped machines. Search by name, zone, or machine type, filter by status, or select a VM name to inspect it in Google Cloud Console. **Segarkan** refreshes the list. The separate **Model di Compute Engine** panel controls only inference VMs created by this dashboard.
 
 - In Cloud Shell, the launcher reads the [project selected in the console](https://docs.cloud.google.com/shell/docs/how-cloud-shell-works) at startup. It uses [gcloud compute instances list](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/list) under your authorized Cloud Shell account. Restart the launcher after switching projects. People signed in to this dashboard can see that inventory.
 - On other hosts, [connect Google Cloud](#connect-google-cloud) and select or enter a project. The dashboard uses the [Compute Engine aggregated list API](https://docs.cloud.google.com/compute/docs/reference/rest/v1/instances/aggregatedList). Enable the Compute Engine API and grant the selected identity `compute.instances.list`. A connection error and an empty project have separate messages.
@@ -75,6 +76,23 @@ The dashboard opens on **Daftar VM** (VM list). It lists Compute Engine instance
 The estimate uses 4, 2, 1.1, or 0.6 bytes per parameter for FP32, FP16/BF16, 8-bit, or 4-bit weights. Quantization overhead varies. The [KV cache](https://huggingface.co/docs/transformers/en/kv_cache) uses 16-bit keys and values and accounts for local and full attention when the configuration describes both. Override the per-token cache size when the engine or architecture differs. The manual 128 KiB default is illustrative.
 
 Allow for runtime overhead (default 15%, at least 1 GiB), 2 GiB extra for the OS on CPU hosts, and 20 GiB of disk beyond one copy of the weights. These are planning assumptions for text inference. Validate the checkpoint format, actual free memory, throughput, and [GPU availability](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones) before spending money. The estimator does not change the available Cloud Run presets.
+
+## Deploy a model to Compute Engine
+
+Start the [Cloud Shell dashboard](#google-cloud-quickstart) in standard mode. A running dashboard needs a one-time restart with `python3 ~/cloudshell.py --update` to install a new release. The VM workflow uses the Cloud Shell account and project shown in **Daftar VM**, even when another account is connected for Cloud Run. Anyone who can sign in to this dashboard can create billable VMs and manage these deployments.
+
+1. In **Daftar VM** or **Server & VM**, select **Buat VM & deploy model**. Check the project and account. Pick a public Hugging Face GGUF from the catalog. Start with Qwen2.5 0.5B for a small CPU test.
+2. Choose a name, region, zone, E2 machine and balanced boot disk. Review the sizing assumptions, estimated price, and consent checkbox. Click **Buat VM dan deploy** once. The dashboard queues the job in SQLite and requests activation of Compute Engine and IAP APIs.
+3. Keep the dashboard running. The deployment card shows creation, package installation, download, inference startup and **Siap**. The browser checks every three seconds while work is pending. Some stages may complete between checks. The inventory table updates separately.
+4. Choose **Pakai di Chat** or **Pakai di Arena**. The dashboard adds the provider after verifying the model through the IAP tunnel. Restarting the dashboard with the same account, project and database resumes monitoring.
+5. **Matikan** stops compute charges after shutdown. Disk charges continue. **Nyalakan** restarts the VM using cached weights. **Hapus VM** requires typing the name and deletes the VM, boot disk, dedicated firewall rule and provider. It leaves the project APIs enabled.
+
+> [!IMPORTANT]
+> Closing Cloud Shell, signing out, or seeing **Gagal** does not stop a running VM. Check the inventory and delete unwanted resources. Keep the dashboard database until cleanup is complete. If installation fails, check outbound internet access and disk space, then stop and start to rerun the startup script. **Coba lagi** retries creation or checks an existing VM without resetting its disk.
+
+**Requirements.** Use a billing-enabled project with the default VPC and regional subnet, E2 quota, ephemeral external IPv4 for downloads, and permission to use guest attributes. The account needs permission to enable services, create and manage instances and disks, use the subnet and external IP, manage the dedicated firewall rule, read [guest attributes](https://docs.cloud.google.com/compute/docs/metadata/manage-guest-attributes), and open [IAP TCP tunnels](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding) to port 11435. The dashboard does not grant IAM roles. The VM runs Debian 12 without an attached service account. Ollama listens on loopback. Nginx accepts model listing and chat through IAP from `35.235.240.0/20` with a per-VM credential. Protect the database and access to VM metadata, which contains the startup script and credential.
+
+**Cost estimates.** The static budget uses [Linux E2 regional rates](https://instances.usage.ai/gcp/compute/e2-standard-2) scaled by vCPUs. It assumes 730 hours per month, $0.005/hour for IPv4 and $0.10/GB-month for balanced disk in Iowa or $0.14 in Jakarta and Singapore. Actual [compute](https://cloud.google.com/compute/vm-instance-pricing), [disk](https://cloud.google.com/compute/disks-image-pricing) and [network](https://cloud.google.com/vpc/network-pricing) charges can differ. The reference excludes discounts, taxes and data transfer. The GPU estimate is informational. The deployed machines use CPUs only.
 
 ## Host on Compute Engine
 
@@ -233,7 +251,7 @@ You can also set `HF_TOKEN` or `OPENAI_API_KEY` in `.env` and rerun the installe
 
 ## Deploy to Cloud Run
 
-Open **Server & VM → Model di Google Cloud** (Models on Google Cloud). Choose **Qwen2.5 0.5B** or **SmolLM2 360M**. Each model runs on its own private Cloud Run service using Ollama. The service runs at most one instance with 2 vCPUs and 4 GiB of memory, and can scale to zero when idle.
+Open **Server & VM → Model di Cloud Run**. Choose **Qwen2.5 0.5B** or **SmolLM2 360M**. Each model runs on its own private Cloud Run service using Ollama. The service runs at most one instance with 2 vCPUs and 4 GiB of memory, and can scale to zero when idle.
 
 > **Shared access and costs**
 >

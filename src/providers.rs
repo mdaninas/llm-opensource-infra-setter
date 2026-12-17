@@ -58,16 +58,16 @@ fn from_row(r: &Value) -> Provider {
 }
 
 impl Provider {
-    pub fn is_cloud_run(&self) -> bool {
-        self.builtin && self.id.starts_with("gcp-run-")
+    pub fn is_managed(&self) -> bool {
+        self.builtin && (self.id.starts_with("gcp-run-") || self.id.starts_with("gcp-vm-"))
     }
 
     pub fn check_model(&self, model: &str) -> crate::ApiResult<()> {
         if !self.enabled {
             return Err(crate::bad("Provider dinonaktifkan"));
         }
-        if self.is_cloud_run() && !self.models.iter().any(|m| m == model) {
-            return Err(crate::bad("Pilih model yang telah di-deploy pada layanan Cloud Run ini."));
+        if self.is_managed() && !self.models.iter().any(|m| m == model) {
+            return Err(crate::bad("Pilih model yang telah di-deploy pada layanan ini."));
         }
         Ok(())
     }
@@ -101,7 +101,7 @@ impl Provider {
         if let Some(o) = v.as_object_mut() {
             o.remove("api_key");
             o.remove("extra_headers");
-            o.insert("managed".into(), json!(self.is_cloud_run()));
+            o.insert("managed".into(), json!(self.is_managed()));
             o.insert("has_key".into(), json!(!key.is_empty()));
             o.insert("key_hint".into(), json!(hint));
         }
@@ -118,9 +118,12 @@ impl Provider {
         method: reqwest::Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, String> {
-        if self.is_cloud_run() {
+        if self.is_managed() {
             if !crate::auth::cloud_access_enabled(st) {
                 return Err("Aktifkan login dashboard sebelum memakai model Cloud Run dari jaringan.".into());
+            }
+            if let Some(id) = self.id.strip_prefix("gcp-vm-") {
+                return crate::compute::request(st, id, method, path).await;
             }
             let origin = crate::cloud_run::managed_provider(st, &self.id)
                 .map_err(|e| e.1)?
@@ -243,7 +246,7 @@ pub async fn fetch_models(st: &Shared, p: &Provider) -> Value {
         Err(message) => return json!({"models":p.models,"remote_count":0,"error":message}),
     };
     let res = request
-        .timeout(std::time::Duration::from_secs(if p.is_cloud_run() { 300 } else { 20 }))
+        .timeout(std::time::Duration::from_secs(if p.is_managed() { 300 } else { 20 }))
         .send()
         .await;
     match res {

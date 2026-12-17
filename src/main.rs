@@ -7,6 +7,7 @@ mod cloud_auth;
 mod cloud_oauth;
 mod cloud_projects;
 mod cloud_run;
+mod compute;
 mod config;
 mod db;
 mod evals;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub gcp: gcp::Gcp,
     pub cloud_auth: cloud_auth::Credentials,
+    pub tunnels: compute::Tunnels,
     pub oauth: cloud_oauth::OAuthState,
     pub batches: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub login_fails: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -132,6 +134,7 @@ async fn main() {
     let state: Shared = Arc::new(AppState {
         gcp: gcp::Gcp::new(cfg.gcp_fake),
         cloud_auth: cloud_auth::Credentials::new(),
+        tunnels: Default::default(),
         oauth: cloud_oauth::OAuthState::new(),
         cfg,
         db,
@@ -143,6 +146,7 @@ async fn main() {
 
     providers::seed_builtin(&state).expect("gagal seed provider");
     cloud_run::init(&state).expect("gagal menyiapkan deployment Cloud Run");
+    compute::init(&state).expect("gagal menyiapkan deployment Compute Engine");
     evals::seed_default_suite(&state).expect("gagal seed test suite");
     evals::mark_orphans(&state);
 

@@ -128,6 +128,7 @@ def check_api(api, mock, legacy, password):
     call = api.request
     call("/api/providers", status=401)
     call("/api/cloud/models", status=401)
+    call("/api/cloud/vms", status=401)
     call("/api/cloud/instances", status=401)
     assert call("/api/auth/status")["enabled"]
     call("/api/auth/login", "POST", {"password": "invalid"}, status=401)
@@ -148,7 +149,13 @@ def check_api(api, mock, legacy, password):
     call("/api/cloud/models", "POST", deployment, status=403, headers={"Origin": "https://other.example"})
     # A proxy such as Cloud Shell Web Preview can rewrite Host, so the browser's Sec-Fetch-Site decides.
     proxied = {"Origin": "https://8080-cs-preview.cloudshell.dev", "Sec-Fetch-Site": "same-origin"}
-    for path, body in [("/api/cloud/models", deployment), ("/api/cloud/projects/smoke-test/enable", {"confirm": False})]:
+    vm_catalog = call("/api/cloud/vms")
+    assert not vm_catalog["deployments"] and len(vm_catalog["models"]) >= 4
+    vm_request = {"project": "smoke-test", "name": "llm-test", "zone": "asia-southeast2-a",
+                  "model": vm_catalog["models"][0]["id"], "cpu": 2, "disk": 30, "confirm": False}
+    call("/api/providers", "POST", {"id": "gcp-vm-reserved", "name": "Invalid"}, status=400)
+    for path, body in [("/api/cloud/models", deployment), ("/api/cloud/projects/smoke-test/enable", {"confirm": False}),
+                       ("/api/cloud/vms", vm_request)]:
         response = call(path, "POST", body, status=400, headers=proxied)
         assert "Konfirmasikan" in response["error"]
         for site in ("same-site", "cross-site", "none"):

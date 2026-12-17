@@ -27,6 +27,9 @@ FAKE_GCLOUD = """#!/bin/sh
 set -eu
 echo "$*" >> "$(dirname "$0")/gcloud.log"
 case "$*" in
+  'services enable compute.googleapis.com iap.googleapis.com --project=demo-project --account=dev@example.com --quiet --format=none')
+    echo 'mock API permission denied' >&2
+    exit 1 ;;
   'config get-value account --quiet') echo dev@example.com ;;
   'auth print-access-token --quiet --account=dev@example.com' | \\
   'auth print-access-token --account=dev@example.com --quiet') echo fake-access-token ;;
@@ -131,6 +134,14 @@ class CloudShellTest(unittest.TestCase):
                 self.assertIn("; Secure", cookie)
                 session = {"Cookie": cookie.split(";")[0]}
                 preview = {**session, "Origin": f"https://{port}-cs-test.cloudshell.dev"}
+                catalog = client.request("/api/cloud/vms", headers=preview)
+                self.assertEqual((catalog["project"], catalog["account"]), ("demo-project", "dev@example.com"))
+                vm = {"project": "demo-project", "name": "llm-test", "zone": "asia-southeast2-a",
+                      "model": catalog["models"][0]["id"], "cpu": 2, "disk": 30, "confirm": False}
+                client.request("/api/cloud/vms", "POST", vm, status=400, headers=preview)
+                client.request("/api/cloud/vms", "POST", {**vm, "confirm": True, "project": "other-project"},
+                               status=400, headers=preview)
+                self.assertFalse(client.request("/api/cloud/vms", headers=preview)["deployments"])
                 for path in ("/api/cloud/projects/demo-project/enable", "/api/cloud/models"):
                     body = {"confirm": False, "project": "demo-project", "region": "asia-southeast2",
                             "model": "qwen2.5:0.5b", "service": "test-model"}
@@ -154,6 +165,25 @@ class CloudShellTest(unittest.TestCase):
                 self.assertEqual([p["id"] for p in projects["projects"]], ["demo-project"])
                 self.assertIn("auth print-access-token --account=dev@example.com --quiet", log.read_text())
                 self.assertNotIn("fake-access-token", json.dumps(projects))
+                # Only the local fake gcloud is on this test's command path.
+                created = client.request("/api/cloud/vms", "POST", {**vm, "confirm": True}, headers=preview)
+                self.assertEqual(created["status"], "creating")
+                self.assertNotIn("secret", created)
+                def wait_for_status(expected):
+                    until = time.monotonic() + 15
+                    while time.monotonic() < until:
+                        rows = client.request("/api/cloud/vms", headers=preview)["deployments"]
+                        if not rows and expected == "removed":
+                            return
+                        if rows and rows[0]["status"] == expected:
+                            return rows[0]
+                        time.sleep(0.25)
+                    self.fail(f"Missing VM state {expected}: {rows}")
+                self.assertIn("mock API permission denied", wait_for_status("failed")["message"])
+                client.request(f"/api/cloud/vms/{created['id']}/delete", "POST",
+                               {"confirm": True, "name": vm["name"]}, headers=preview)
+                wait_for_status("removed")
+                self.assertNotIn("compute instances create", log.read_text())
                 return
             except URLError:
                 time.sleep(0.1)

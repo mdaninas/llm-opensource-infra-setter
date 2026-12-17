@@ -1,4 +1,5 @@
 import { api, button, el, group, heading, httpLink, icon, opt, store, table } from '../ui.js';
+import { computeModels } from './compute.js';
 
 const statuses = {
   RUNNING: 'Aktif', TERMINATED: 'Mati', STOPPING: 'Mematikan',
@@ -6,7 +7,8 @@ const statuses = {
   SUSPENDING: 'Menangguhkan', REPAIRING: 'Memperbaiki'
 };
 
-export function instancesPage(view, { signal }) {
+export function instancesPage(view, ctx) {
+  const { signal } = ctx;
   const project = el('input', { placeholder: 'Project ID', 'aria-label': 'Project ID',
     maxlength: 30, spellcheck: 'false', autocapitalize: 'none', required: true,
     pattern: '[a-z][a-z0-9\\-]{4,28}[a-z0-9]', list: 'vm-projects' });
@@ -24,6 +26,7 @@ export function instancesPage(view, { signal }) {
   const connect = el('a', { class: 'btn', href: '#server' }, icon('provider'), 'Koneksi Google Cloud');
   view.replaceChildren(
     heading('Daftar VM', 'Instance Compute Engine di semua zona project Anda.', refresh),
+    computeModels(ctx, () => { if (!refresh.disabled) load(current); }),
     el('section', { class: 'panel' }, picker, tools, rows),
     group(el('a', { href: '#specs', class: 'btn' }, icon('gpu'), 'Cek spek minimum'),
       el('a', { href: '#server', class: 'btn' }, icon('server'), 'Server & VM')));

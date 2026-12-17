@@ -1,8 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { vmPlan } from '../static/js/pages/compute.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
 const base = { ...example, bits: 16, tokens: 8192, parallel: 1, capacity: 24, reserve: 15 };
+test('Compute Engine estimates include disk and IP and enforce minimum resources', () => {
+  const model = { params: 7.62, min: 4 }, region = { id: 'asia-southeast2', rate: 0.0901 };
+  const plan = vmPlan(model, region, 4, 30);
+  assert.ok(plan.fits && plan.hourly > 2 * region.rate + 0.005 && plan.diskMonth > 0);
+  assert.equal(vmPlan(model, region, 2, 30).fits, false);
+  assert.equal(vmPlan(model, region, 4, 20).fits, false);
+  assert.ok(vmPlan(model, region, 8, 60).hourly > plan.hourly);
+});
 test('accepts model IDs and page links, rejects other destinations', () => {
   assert.equal(modelId('https://huggingface.co/' + example.id + '/'), example.id);
   assert.equal(modelId('Qwen/Qwen2.5-0.5B-Instruct'), 'Qwen/Qwen2.5-0.5B-Instruct');

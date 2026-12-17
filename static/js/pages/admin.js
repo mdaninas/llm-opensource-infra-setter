@@ -21,6 +21,7 @@ import {
 } from '../ui.js';
 import { clearCatalog } from '../models.js';
 import { cloudModels, useCloudModel } from './cloud.js';
+import { computeModels } from './compute.js';
 
 export async function providerPage(view, ctx) {
   let rows = await ctx.fetchProviders();
@@ -246,7 +247,7 @@ export async function providerPage(view, ctx) {
             el('dt', {}, p.managed ? 'Model deployment' : 'Model manual'),
             el('dd', {}, p.models.length),
             el('dt', {}, p.managed ? 'Autentikasi' : 'API key'),
-            el('dd', {}, p.managed ? 'Google Cloud IAM' : p.has_key ? p.key_hint || 'Tersedia' : 'Belum diisi')
+            el('dd', {}, p.managed ? (p.id.startsWith('gcp-vm-') ? 'Google Cloud IAP' : 'Google Cloud IAM') : p.has_key ? p.key_hint || 'Tersedia' : 'Belum diisi')
           ),
           controls,
           info
@@ -689,6 +690,7 @@ export async function serverPage(view, ctx) {
       el('a', { href: '#specs', class: 'btn' }, icon('gpu'), 'Cek spek minimum'),
       button('Segarkan', 'refresh', () => guarded(refresh))
     ),
+    computeModels(ctx),
     cloudModels(ctx),
     el(
       'div',

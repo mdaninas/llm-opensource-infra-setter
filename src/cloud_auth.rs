@@ -141,7 +141,7 @@ impl Credentials {
             .then_some(HostIdentity::Metadata)
     }
 
-    async fn token(&self, audience: Option<&str>) -> Result<String, String> {
+    pub(crate) async fn token(&self, audience: Option<&str>) -> Result<String, String> {
         let Some(host) = self.host().await else {
             return Err(if instances::in_cloud_shell() {
                 SHELL_LOGIN

@@ -25,7 +25,7 @@ export function cloudModels(ctx) {
   const refreshButton = button('Segarkan deployment', 'refresh', refresh, 'icon-only');
   const element = el('section', { class: 'panel cloud-panel', 'aria-labelledby': 'cloud-model-heading' },
     el('div', { class: 'section-head' },
-      el('div', {}, el('h2', { id: 'cloud-model-heading' }, 'Model di Google Cloud'),
+      el('div', {}, el('h2', { id: 'cloud-model-heading' }, 'Model di Cloud Run'),
         el('p', { class: 'muted' }, 'Jalankan model di layanan Cloud Run privat milik project Anda.')),
       group(refreshButton, deploy)),
     error, connection, rows);
