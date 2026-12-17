@@ -115,7 +115,7 @@ fn unseal(secret: &str, purpose: &str, encoded: &str) -> ApiResult<Vec<u8>> {
     Ok(plain.to_vec())
 }
 
-fn read_secret(st: &Shared, name: &str) -> ApiResult<Option<Vec<u8>>> {
+pub(crate) fn read_secret(st: &Shared, name: &str) -> ApiResult<Option<Vec<u8>>> {
     let row = st
         .db
         .query_one("SELECT value FROM settings WHERE key=?", [name])?;
@@ -127,7 +127,7 @@ fn read_secret(st: &Shared, name: &str) -> ApiResult<Option<Vec<u8>>> {
     .transpose()
 }
 
-fn save_secret(st: &Shared, name: &str, bytes: Vec<u8>) -> ApiResult<()> {
+pub(crate) fn save_secret(st: &Shared, name: &str, bytes: Vec<u8>) -> ApiResult<()> {
     let encrypted = seal(&st.cfg.secret_key, name, bytes)?;
     st.db.set_setting(name, &json!(encrypted))?;
     Ok(())

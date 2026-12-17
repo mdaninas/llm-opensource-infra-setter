@@ -154,6 +154,10 @@ def check_api(api, mock, legacy, password):
     plan = call("/api/cloud/vm-plan", "POST", {"model": vm_catalog["models"][0]["id"]}, headers=proxied)
     assert plan["format"] == "GGUF" and any(o["gpu"] == "NVIDIA T4" for o in plan["options"])
     call("/api/cloud/vm-plan", "POST", {"model": "https://example.org/team/model"}, status=400)
+    invalid_hub = {"token": "invalid-hub-key"}
+    assert invalid_hub["token"] not in str(call("/api/cloud/hf-hub", "POST", invalid_hub, status=400, headers=proxied))
+    call("/api/cloud/hf-hub", "POST", invalid_hub, status=403, headers={"Origin": "https://other.example"})
+    call("/api/cloud/hf-hub", "DELETE", status=403, headers={"Origin": "https://other.example"})
     call("/api/cloud/vm-check", "POST", {"project": "smoke-test", "zone": "us-central1-a",
          "machine": "g2-standard-4"}, status=400, headers=proxied)
     vm_request = {"project": "smoke-test", "name": "llm-test", "zone": "asia-southeast2-a",

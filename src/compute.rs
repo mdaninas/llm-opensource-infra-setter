@@ -49,6 +49,18 @@ fn schema(db: &db::Db) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if db
+        .query_one(
+            "SELECT 1 FROM pragma_table_info('vm_models') WHERE name='gated'",
+            [],
+        )?
+        .is_none()
+    {
+        db.exec(
+            "ALTER TABLE vm_models ADD COLUMN gated INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     db.exec("CREATE TRIGGER IF NOT EXISTS vm_provider AFTER UPDATE OF status ON vm_models
         WHEN NEW.status='ready' BEGIN
         INSERT INTO providers(id,name,base_url,models,enabled,builtin,created_at)
@@ -120,6 +132,11 @@ pub struct Create {
     confirm: bool,
 }
 fn validate(input: &Create, plan: &vm_plan::Plan) -> ApiResult<String> {
+    if let Some(access) = &plan.access
+        && !access.allowed
+    {
+        return Err(bad(access.message.clone()));
+    }
     if !input.confirm {
         return Err(bad("Konfirmasikan pembuatan VM, aktivasi API, dan biaya."));
     }
@@ -157,8 +174,8 @@ fn enqueue(db: &db::Db, input: &Create, account: &str, plan: &vm_plan::Plan) -> 
     let machine = validate(input, plan)?;
     let id = db::new_id();
     let count = db.exec(
-        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at,revision)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
+        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at,revision,gated)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
         params![
             id,
             input.project,
@@ -169,7 +186,7 @@ fn enqueue(db: &db::Db, input: &Create, account: &str, plan: &vm_plan::Plan) -> 
             input.disk,
             plan.model,
             hex::encode(rand::random::<[u8; 32]>()),
-            db::now(), plan.revision
+            db::now(), plan.revision, plan.access.is_some()
         ],
     )?;
     if count == 0 {
@@ -352,6 +369,15 @@ fn gpu(row: &Value) -> bool {
 }
 fn startup(row: &Value) -> String {
     include_str!("vm-startup.sh")
+        .replace("@GATED@", if row["gated"] == 1 { "yes" } else { "no" })
+        .replace(
+            "@RECEIVER@",
+            if row["gated"] == 1 {
+                include_str!("vm-receive.py")
+            } else {
+                ""
+            },
+        )
         .replace("@MODEL@", s(row, "model"))
         .replace("@GPU@", if gpu(row) { "yes" } else { "no" })
         .replace("@REVISION@", s(row, "revision"))
@@ -617,6 +643,11 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
     if action == "create" && vm.is_none() && s(row, "uid").is_empty() {
         // Quota can change while queued. This also covers retries.
         check_deployment_quota(st, row).await?;
+        if row["gated"] == 1 {
+            // Verify the pinned files before incurring charges, including after a retry.
+            // Generate fresh signed links only when the receiver is ready.
+            crate::hf_hub::manifest(st, s(row, "model"), s(row, "revision")).await?;
+        }
         if db.exec(
             "UPDATE vm_models SET touched=1 WHERE id=? AND rev=?",
             params![id, row["rev"].as_i64()],
@@ -723,6 +754,53 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
         ));
     }
     match stage {
+        "authorizing" if row["gated"] == 1 => {
+            if row["status"] == "authorizing" && since > 0.0 && db::now() - since > 600.0 {
+                return Err(bad(
+                    "Transfer izin model terlalu lama. Periksa koneksi IAP.",
+                ));
+            }
+            progress(
+                db,
+                row,
+                "watch",
+                "authorizing",
+                "Menyinkronkan file Hugging Face melalui IAP…",
+                5.0,
+            )?;
+            let port = forward(st, row).await?;
+            let manifest = crate::hf_hub::manifest(st, s(row, "model"), s(row, "revision")).await?;
+            if lookup(db, id)?["rev"] != row["rev"] {
+                return Ok(());
+            }
+            let sent = local_request(port, row, reqwest::Method::POST, "/hub-files")?
+                .timeout(Duration::from_secs(120))
+                .json(&manifest)
+                .send()
+                .await;
+            if !sent.is_ok_and(|r| r.status().is_success()) {
+                st.tunnels.lock().await.remove(id);
+                return progress(
+                    db,
+                    row,
+                    "watch",
+                    "authorizing",
+                    "Menunggu koneksi unduhan melalui IAP…",
+                    8.0,
+                );
+            }
+            progress(
+                db,
+                row,
+                "watch",
+                "downloading",
+                "Mengunduh model dari Hugging Face…",
+                8.0,
+            )
+        }
+        "failed-authorizing" => Err(bad(
+            "Sinkronisasi Hugging Face belum selesai. Periksa token baca, lalu matikan dan nyalakan VM.",
+        )),
         "ready" => {
             let port = forward(st, row).await?;
             let response = local_request(port, row, reqwest::Method::GET, "/models")?
@@ -759,7 +837,7 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
             "Instalasi Docker atau Ollama gagal. Periksa akses internet VM.",
         )),
         "failed-downloading" => Err(bad(
-            "Unduhan model gagal. Periksa akses publik, jaringan, dan ruang disk.",
+            "Unduhan model gagal. Periksa akses Hugging Face, jaringan, dan ruang disk.",
         )),
         "failed-starting" => Err(bad(
             "Model gagal dimuat. Periksa kompatibilitas runtime serta kapasitas RAM dan VRAM.",
@@ -855,6 +933,23 @@ mod tests {
         assert!(public.get("secret").is_none() && public.get("account").is_none());
         let row = lookup(&db, s(&public, "id")).unwrap();
         (db, row)
+    }
+    #[test]
+    fn gated_vm_requires_access_and_embeds_only_the_receiver() {
+        let (db, mut row) = fixture();
+        let mut plan = vm_plan::preset(MODELS[0].0).unwrap();
+        plan.access = Some(crate::hf_hub::Access::default());
+        assert!(validate(&input(), &plan).is_err());
+        plan.access.as_mut().unwrap().allowed = true;
+        let mut create = input();
+        create.name = "gated-model".to_owned();
+        let public = enqueue(&db, &create, "dev@example.com", &plan).unwrap();
+        assert!(!startup(&row).contains("class Receive"));
+        row = lookup(&db, s(&public, "id")).unwrap();
+        assert_eq!(row["gated"], 1);
+        let script = startup(&row);
+        assert!(script.contains("class Receive") && script.contains("gated='yes'"));
+        assert!(!script.contains("HF_TOKEN") && !script.contains("@RECEIVER@"));
     }
     #[test]
     fn validate_before_provisioning() {

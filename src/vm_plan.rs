@@ -1,9 +1,9 @@
-//! Resolve public model metadata and size a single-user inference VM.
+//! Resolve model metadata and size a single-user inference VM.
+use crate::hf_hub;
 use crate::{ApiResult, Shared, bad};
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
 
 const GIB: f64 = 1073741824.0;
 pub const PRESETS: &[(&str, f64, u32)] = &[
@@ -36,6 +36,7 @@ pub struct Plan {
     pub repo: String,
     pub model: String,
     pub revision: String,
+    pub access: Option<hf_hub::Access>,
     format: &'static str,
     file: String,
     weights: f64,
@@ -168,6 +169,7 @@ impl Plan {
         Ok(Plan {
             repo: repo.into(),
             revision: revision.into(),
+            access: None,
             file: file.into(),
             format: if gguf { "GGUF" } else { "Safetensors" },
             model,
@@ -197,7 +199,7 @@ fn parse(source: &str) -> ApiResult<(String, Option<String>)> {
         }
         _ => {
             return Err(bad(
-                "Gunakan URL publik huggingface.co/pemilik/model atau link file GGUF di main.",
+                "Gunakan URL huggingface.co/pemilik/model atau link file GGUF di main.",
             ));
         }
     };
@@ -224,13 +226,8 @@ fn valid_gguf(file: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
-    if data["private"] == true
-        || !matches!(
-            data.get("gated"),
-            None | Some(Value::Null) | Some(Value::Bool(false))
-        )
-    {
-        return Err(bad("Gunakan model publik tanpa persetujuan akses."));
+    if data["private"] == true {
+        return Err(bad("Repo privat belum didukung."));
     }
     let rev = data["sha"]
         .as_str()
@@ -263,15 +260,19 @@ fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
     }
     if data["pipeline_tag"] != "text-generation" || data["config"]["auto_map"].is_object() {
         return Err(bad(
-            "Gunakan model generasi teks publik tanpa kode kustom, atau repo GGUF satu file.",
+            "Gunakan model generasi teks tanpa kode kustom, atau repo GGUF satu file.",
         ));
     }
     let mut total = 0u64;
+    let mut first = "";
     for (name, size) in items {
         if !name.contains('/')
             && (name == "model.safetensors"
                 || (name.starts_with("model-") && name.ends_with(".safetensors")))
         {
+            if first.is_empty() {
+                first = name;
+            }
             total = total.saturating_add(size);
         }
     }
@@ -280,7 +281,7 @@ fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
             "Tidak ada bobot Safetensors standar atau GGUF tunggal. File GGUF terpisah belum didukung.",
         ));
     }
-    Plan::build(repo, rev, "model.safetensors", total as f64 / GIB, false)
+    Plan::build(repo, rev, first, total as f64 / GIB, false)
 }
 pub fn preset(source: &str) -> Option<Plan> {
     let &(repo, params, _) = PRESETS.iter().find(|m| m.0 == source)?;
@@ -291,31 +292,21 @@ pub async fn resolve(st: &Shared, source: &str) -> ApiResult<Plan> {
         return Ok(p);
     }
     let (repo, file) = parse(source)?;
-    let mut res = st
-        .http
-        .get(format!(
-            "https://huggingface.co/api/models/{repo}?blobs=true"
-        ))
-        .timeout(Duration::from_secs(18))
-        .send()
-        .await
-        .map_err(|_| bad("Hugging Face tidak dapat dihubungi. Coba lagi."))?;
-    if !res.status().is_success() {
-        return Err(bad(format!(
-            "Hugging Face HTTP {}. Periksa link dan akses publik model.",
-            res.status().as_u16()
-        )));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|_| bad("Metadata terputus."))? {
-        if bytes.len() + chunk.len() > 4_000_000 {
-            return Err(bad("Metadata repo terlalu besar."));
+    let data = hf_hub::metadata(st, &repo, None).await?;
+    let mut plan = from_hub(&repo, file.as_deref(), &data)?;
+    if !matches!(
+        data.get("gated"),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    ) {
+        plan.access = Some(hf_hub::access(st, &repo, &plan.revision, &plan.file).await);
+        if plan.format == "GGUF" {
+            // The original download and Ollama's imported copy coexist on disk.
+            for choice in &mut plan.options {
+                choice.disk += (plan.weights.ceil() as u32).div_ceil(10) * 10;
+            }
         }
-        bytes.extend_from_slice(&chunk);
     }
-    let data: Value =
-        serde_json::from_slice(&bytes).map_err(|_| bad("Metadata model tidak valid."))?;
-    from_hub(&repo, file.as_deref(), &data)
+    Ok(plan)
 }
 pub async fn plan(State(st): State<Shared>, Json(req): Json<Lookup>) -> ApiResult<Json<Plan>> {
     resolve(&st, &req.model).await.map(Json)
@@ -367,7 +358,7 @@ mod tests {
                 .weights
                 > plan.weights
         );
-        data["gated"] = json!("manual");
+        data["private"] = json!(true);
         assert!(from_hub("demo/test", None, &data).is_err());
     }
     #[test]

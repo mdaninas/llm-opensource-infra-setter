@@ -29,6 +29,9 @@ test('cloud prices replace every local rate and GPU checks fail closed', () => {
   assert.equal(readyToDeploy(machine, { rates, quota: { remaining: 0 } }), false);
   assert.equal(readyToDeploy(machine, { quota: { remaining: 1 } }), false);
   assert.equal(readyToDeploy(machine, { rates, quota: { remaining: 1 } }), true);
+  assert.equal(readyToDeploy(machine, { rates, quota: { remaining: 1 } }, {allowed:false}), false);
+  assert.equal(readyToDeploy(machine, { rates, quota: { remaining: 1 } }, {allowed:true}), true);
+  assert.equal(readyToDeploy({ gpu: '' }, { rates }, {allowed:false}), false);
   assert.equal(readyToDeploy({ gpu: '' }, { rates }), true);
 });
 test('accepts model IDs and page links, rejects other destinations', () => {

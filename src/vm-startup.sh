@@ -5,6 +5,7 @@ model='@MODEL@'
 image='@IMAGE@'
 gpu='@GPU@'
 revision='@REVISION@'
+gated='@GATED@'
 # Official linux/amd64 vllm/vllm-openai:v0.35.0
 vllm='docker.io/vllm/vllm-openai@sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff'
 stage=installing
@@ -64,6 +65,15 @@ server {
     listen 11435;
     allow 35.235.240.0/20;
     deny all;
+    location = /v1/hub-files {
+        if (!-f /run/llmd-hub-ready) { return 404; }
+        if ($http_authorization != "Bearer @KEY@") { return 403; }
+        if ($request_method != POST) { return 405; }
+        client_max_body_size 48m;
+        proxy_request_buffering off;
+        proxy_http_version 1.1;
+        proxy_pass http://127.0.0.1:11436;
+    }
     location ~ ^/v1/(models|chat/completions)$ {
         if ($http_authorization != "Bearer @KEY@") { return 403; }
         proxy_set_header Authorization "";
@@ -82,20 +92,41 @@ ln -sf /etc/nginx/sites-available/llmd /etc/nginx/sites-enabled/llmd
 nginx -t
 systemctl enable --now nginx
 systemctl reload nginx
+weights=llmd-weights
+mount=()
+if [[ "$gated" == yes ]]; then
+  weights=/var/lib/llmd-weights
+  mount=(-v "$weights:/weights:ro")
+  if [[ ! -f "$weights/.complete" ]]; then
+    stage=authorizing
+    result=0
+    timeout 2700 python3 - <<'RECEIVE' || result=$?
+@RECEIVER@
+RECEIVE
+    unlink /run/llmd-hub-ready 2>/dev/null || true
+    if [[ "$result" != 0 ]]; then
+      if [[ "$result" != 2 ]]; then stage=downloading; fi
+      false
+    fi
+    touch "$weights/.complete"
+  fi
+fi
 if [[ "$model" != hf.co/* ]]; then
-  # Only pinned public Safetensors. The inference container runs offline and
+  # Only pinned Safetensors. The inference container runs offline and
   # never opts into a repository's custom Python code.
   stage=downloading
   report "$stage"
   if ! docker container inspect llmd >/dev/null 2>&1; then
-    timeout 1800 docker run --rm -v llmd-weights:/weights --entrypoint python3 "$vllm" \
+    if [[ "$gated" != yes ]]; then
+      timeout 1800 docker run --rm -v llmd-weights:/weights --entrypoint python3 "$vllm" \
       -c 'from huggingface_hub import snapshot_download
 import sys
 snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir="/weights",
     allow_patterns=["model*.safetensors", "*.json", "*.model", "*.tiktoken", "*.txt", "*.jinja"],
     ignore_patterns=["*/*"])' "$model" "$revision"
+    fi
     docker run -d --name llmd --restart unless-stopped --network host --shm-size=2g --gpus all \
-      -v llmd-weights:/weights:ro -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 "$vllm" \
+      -v "$weights:/weights:ro" -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 "$vllm" \
       /weights --served-model-name "$model" --host 127.0.0.1 --port 11434 \
       --load-format safetensors --max-model-len 2048 --max-num-seqs 1 --enforce-eager
   else
@@ -113,7 +144,7 @@ snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir="/weights
   false
 fi
 if ! docker container inspect llmd >/dev/null 2>&1; then
-  docker run -d --name llmd --restart unless-stopped --network host "${device[@]}" \
+  docker run -d --name llmd --restart unless-stopped --network host "${device[@]}" "${mount[@]}" \
     -v llmd-models:/root/.ollama -e OLLAMA_HOST=127.0.0.1:11434 \
     -e OLLAMA_CONTEXT_LENGTH=2048 -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_NO_CLOUD=1 "$image"
 else
@@ -126,7 +157,12 @@ done
 stage=downloading
 report "$stage"
 if ! docker exec llmd ollama show "$model" >/dev/null 2>&1; then
-  timeout 1800 docker exec llmd ollama pull "$model"
+  if [[ "$gated" == yes ]]; then
+    printf 'FROM /weights/%s\n' "${model##*:}" > "$weights/Modelfile"
+    timeout 1800 docker exec llmd ollama create "$model" -f /weights/Modelfile
+  else
+    timeout 1800 docker exec llmd ollama pull "$model"
+  fi
 fi
 stage=starting
 report "$stage"

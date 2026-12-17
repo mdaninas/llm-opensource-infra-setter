@@ -229,6 +229,16 @@
 .vm-dialog { width: min(640px, calc(100vw - 24px)); }
 .vm-form { gap: 12px; }
 .vm-form > p { margin: 0; font-size: 13px; }
+.vm-hub {
+  border-left: 3px solid var(--line);
+  padding: 2px 0 2px 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.vm-hub p { margin: 6px 0; }
+.vm-hub .actions { margin-top: 8px; flex-wrap: wrap; }
+.vm-hub .stack { gap: 4px; }
+.vm-hub[hidden], .vm-hub [hidden] { display: none; }
 .vm-estimate {
   border: 1px solid var(--line);
   background: var(--soft);

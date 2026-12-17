@@ -12,6 +12,7 @@ mod config;
 mod db;
 mod evals;
 mod gcp;
+mod hf_hub;
 mod instances;
 mod providers;
 mod system;

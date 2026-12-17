@@ -3,11 +3,12 @@ import { clearCatalog } from '../models.js';
 
 const route = '/cloud/vms';
 const stages = {
+  authorizing: 'Sinkronisasi Hugging Face',
   creating: 'Membuat VM', drivers: 'Menyiapkan driver GPU', installing: 'Memasang dependensi', downloading: 'Mengunduh model',
   starting: 'Menjalankan inferensi', ready: 'Siap', stopping: 'Mematikan VM', stopped: 'Mati',
   checking: 'Memeriksa koneksi', deleting: 'Menghapus VM', failed: 'Gagal'
 };
-const steps = ['creating', 'drivers', 'installing', 'downloading', 'starting', 'ready'];
+const steps = ['creating', 'drivers', 'installing', 'authorizing', 'downloading', 'starting', 'ready'];
 const labels = { start: 'Nyalakan', stop: 'Matikan', delete: 'Hapus VM', retry: 'Coba lagi' };
 
 const inRegion = (c, region) => c.zones.some(zone => zone.startsWith(region + '-'));
@@ -28,8 +29,8 @@ export function vmCost(machine, disk, rates) {
   return { diskMonth, hourly };
 }
 
-export function readyToDeploy(machine, check) {
-  return !!check?.rates && (!machine.gpu || check.quota?.remaining >= 1);
+export function readyToDeploy(machine, check, access) {
+  return (!access || access.allowed === true) && !!check?.rates && (!machine.gpu || check.quota?.remaining >= 1);
 }
 
 export function computeModels(ctx, inventoryChanged = () => {}) {
@@ -139,13 +140,15 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     const region = el('select'), zone = el('select'), machine = el('select');
     const disk = el('input', { type: 'number', max: 200, required: true });
     const plan = el('div', { class: 'vm-estimate', 'aria-live': 'polite' });
+    const hub = el('div', { class: 'vm-hub', hidden: true, 'aria-live': 'polite' });
     const consent = el('input', { type: 'checkbox', required: true });
     const submit = el('button', { class: 'btn primary', type: 'submit', disabled: true }, 'Buat VM dan deploy');
     const advanced = el('details', { class: 'vm-advanced' }, el('summary', {}, 'Sesuaikan mesin, zona, dan disk'),
       field('Mesin', machine), el('div', { class: 'form-grid' }, field('Zona', zone), field('Disk boot (GB)', disk)));
     const form = el('form', { class: 'stack vm-form' },
       el('p', { class: 'muted' }, project ? project + ' · ' + account : 'Pratinjau biaya. Deploy tersedia saat dashboard berjalan di Cloud Shell.'),
-      field('Link atau ID model Hugging Face', link, 'Tempel link model publik atau file GGUF. Rekomendasi muncul otomatis.'),
+      field('Link atau ID model Hugging Face', link, 'Tempel link model publik, gated, atau file GGUF.'),
+      hub,
       el('div', { class: 'form-grid' }, field('Pilihan cepat', preset), field('Akselerasi', mode)),
       el('div', { class: 'form-grid' }, field('Nama VM', name), field('Region', region)),
       plan, advanced,
@@ -166,6 +169,58 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     function reset() {
       consent.checked = false;
       submit.disabled = true;
+    }
+    function renderHub() {
+      const access = data.access;
+      if (!access) return;
+      hub.hidden = false;
+      const token = el('input', { type: 'password', autocomplete: 'new-password', spellcheck: 'false',
+        maxlength: 256, placeholder: 'hf_…', 'aria-label': 'Token baca Hugging Face' });
+      const status = el('p', { class: 'inline-error', role: 'alert' });
+      const save = button('Hubungkan & periksa', 'check', () => sync(false), 'small primary');
+      const editor = el('div', { class: 'stack', hidden: access.allowed },
+        field('Token baca Hugging Face', token, 'Gunakan token Read atau fine-grained dengan izin baca model ini. Token disimpan terenkripsi untuk pengguna dashboard ini.'),
+        group(save, httpLink('https://huggingface.co/settings/tokens', 'Buat token')), status);
+      const actions = group(button('Cek ulang akses', 'refresh', () => lookup(0), 'small'));
+      if (access.allowed) actions.append(button('Ganti token', null, () => {
+        editor.hidden = !editor.hidden;
+        if (!editor.hidden) token.focus();
+      }, 'small'));
+      if (access.saved) actions.append(button('Hapus token Hub', null, () => {
+        actions.replaceChildren(el('span', {}, 'Hapus token Hub dari dashboard? Token Provider tetap tersimpan.'),
+          button('Ya, hapus', null, () => sync(true), 'small danger'), button('Batal', null, renderHub, 'small'));
+      }, 'small'));
+      const identity = access.account ? ' · @' + access.account + (access.saved ? '' : ' (Provider)') : '';
+      hub.replaceChildren(el('strong', {}, 'Model gated' + identity),
+        el('p', {}, access.message),
+        access.allowed ? el('small', {}, 'Biarkan dashboard berjalan sampai unduhan dimulai.') :
+          el('p', {}, httpLink('https://huggingface.co/' + data.repo, 'Minta akses atau setujui lisensi'),
+            ' di Hugging Face dengan akun yang sama. Setelah disetujui, cek ulang akses.'),
+        editor, actions);
+      const controller = request;
+      token.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); save.click(); } };
+      async function sync(remove) {
+        if (!remove && !token.value.trim()) { status.textContent = 'Masukkan token baca terlebih dahulu.'; return; }
+        if (!window.isSecureContext) { notify('Buka dashboard melalui HTTPS atau localhost.', true); return; }
+        reset();
+        const controls = [...hub.querySelectorAll('button,input')];
+        controls.forEach(c => { c.disabled = true; });
+        status.textContent = '';
+        save.textContent = 'Memeriksa…';
+        try {
+          await api('/cloud/hf-hub', { ...(remove ? { method: 'DELETE' } :
+            { method: 'POST', body: { token: token.value.trim() } }), signal: controller.signal });
+          if (!controller.signal.aborted) lookup(0);
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          if (remove) notify(err.message, true);
+          else status.textContent = err.message;
+        } finally {
+          token.value = '';
+          controls.forEach(c => { c.disabled = false; });
+          save.textContent = 'Hubungkan & periksa';
+        }
+      }
     }
     async function checkCloud(enable = false) {
       checking?.abort();
@@ -234,7 +289,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       const size = disk.valueAsNumber;
       const valid = disk.checkValidity();
       const cost = project && !check?.rates ? null : vmCost(current, valid ? size : current.disk, check?.rates);
-      consent.disabled = saving || !readyToDeploy(current, check);
+      consent.disabled = saving || !readyToDeploy(current, check, data.access);
       submit.disabled = !project || consent.disabled || !consent.checked || !valid;
       const gpu = current.gpu ? current.gpu + ' · ' + current.vram + ' GiB VRAM' : 'CPU';
       const runtime = data.format === 'GGUF' ? 'Ollama' : 'vLLM';
@@ -274,6 +329,9 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     function lookup(delay) {
       cancel();
       reset();
+      consent.disabled = true;
+      hub.hidden = true;
+      hub.replaceChildren();
       data = current = null;
       advanced.hidden = true;
       region.replaceChildren();
@@ -287,6 +345,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
           const response = await api('/cloud/vm-plan', { method: 'POST', body: { model: source }, signal: controller.signal });
           if (controller.signal.aborted) return;
           data = response;
+          renderHub();
           for (const item of mode.options) item.disabled = !choices(data, item.value).length;
           if (mode.selectedOptions[0]?.disabled) mode.value = 'auto';
           region.disabled = mode.disabled = advanced.hidden = false;
@@ -325,7 +384,10 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       } catch (err) {
         if (!signal.aborted) {
           notify(err.message, true);
-          if (modal.open) checkCloud();
+          if (modal.open) {
+            if (data.access) lookup(0);
+            else checkCloud();
+          }
         }
       }
       finally {
