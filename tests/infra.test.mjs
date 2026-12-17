@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { recommend, vmCost } from '../static/js/pages/compute.js';
+import { recommend, vmCost, readyToDeploy } from '../static/js/pages/compute.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
 const base = { ...example, bits: 16, tokens: 8192, parallel: 1, capacity: 24, reserve: 15 };
@@ -17,6 +17,19 @@ test('recommend a compatible GPU for larger models with regional and CPU overrid
   const price = vmCost(t4, 60);
   assert.equal(price.hourly, t4.rate + 0.005 + price.diskMonth / 730);
   assert.ok(vmCost(t4, 80).hourly > price.hourly);
+});
+test('cloud prices replace every local rate and GPU checks fail closed', () => {
+  const machine = { gpu: 'NVIDIA L4', rate: 99 };
+  const rates = { compute: 0.2, gpu: 0.7, disk: 0.13, ipv4: 0.004 };
+  const price = vmCost(machine, 100, rates);
+  assert.equal(price.diskMonth, 13);
+  assert.equal(price.hourly, 0.2 + 0.7 + 0.004 + 13 / 730);
+  assert.equal(readyToDeploy(machine), false);
+  assert.equal(readyToDeploy(machine, { rates }), false);
+  assert.equal(readyToDeploy(machine, { rates, quota: { remaining: 0 } }), false);
+  assert.equal(readyToDeploy(machine, { quota: { remaining: 1 } }), false);
+  assert.equal(readyToDeploy(machine, { rates, quota: { remaining: 1 } }), true);
+  assert.equal(readyToDeploy({ gpu: '' }, { rates }), true);
 });
 test('accepts model IDs and page links, rejects other destinations', () => {
   assert.equal(modelId('https://huggingface.co/' + example.id + '/'), example.id);

@@ -74,7 +74,7 @@ fn s<'a>(r: &'a Value, key: &str) -> &'a str {
 fn host_error() -> AppError {
     bad("Jalankan dashboard dengan login di Cloud Shell pada project dan akun pembuat VM.")
 }
-async fn identity(st: &Shared) -> ApiResult<(String, String)> {
+pub(crate) async fn identity(st: &Shared) -> ApiResult<(String, String)> {
     let project = instances::shell_project()
         .filter(|_| st.cfg.auth_enabled())
         .ok_or_else(host_error)?;
@@ -187,7 +187,38 @@ pub async fn create(State(st): State<Shared>, Json(input): Json<Create>) -> Repl
         return Err(host_error());
     }
     let plan = vm_plan::resolve(&st, &input.model).await?;
+    let machine = validate(&input, &plan)?;
+    crate::vm_check::require_gpu(&st, &project, &input.zone, &machine).await?;
     enqueue(&st.db, &input, &account, &plan).map(Json)
+}
+
+#[derive(Deserialize)]
+pub struct EnableChecks {
+    project: String,
+    confirm: bool,
+}
+
+pub async fn enable_checks(State(st): State<Shared>, Json(input): Json<EnableChecks>) -> Reply {
+    if !input.confirm {
+        return Err(bad(
+            "Konfirmasikan aktivasi Cloud Billing API dan Compute Engine API.",
+        ));
+    }
+    let (project, account) = identity(&st).await?;
+    if input.project != project {
+        return Err(host_error());
+    }
+    run(
+        &json!({"project":project, "account":account}),
+        &[
+            "services",
+            "enable",
+            "cloudbilling.googleapis.com",
+            "compute.googleapis.com",
+        ],
+    )
+    .await?;
+    Ok(Json(json!({"enabled":true})))
 }
 
 #[derive(Deserialize)]
@@ -252,8 +283,10 @@ async fn run(row: &Value, args: &[&str]) -> ApiResult<()> {
         .map_err(|_| bad("Google Cloud belum merespons. Periksa status VM sebelum mencoba lagi."))?
         .map_err(|_| bad("gcloud tidak tersedia."))?;
     if !output.status.success() {
-        let message =
-            String::from_utf8_lossy(&output.stderr).replace(s(row, "secret"), "[redacted]");
+        let mut message = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !s(row, "secret").is_empty() {
+            message = message.replace(s(row, "secret"), "[redacted]");
+        }
         return Err(bad(message.chars().take(800).collect::<String>()));
     }
     Ok(())
@@ -485,6 +518,10 @@ fn progress(
     Ok(())
 }
 
+async fn check_deployment_quota(st: &Shared, row: &Value) -> ApiResult<()> {
+    crate::vm_check::require_gpu(st, s(row, "project"), s(row, "zone"), s(row, "machine")).await
+}
+
 async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
     authorize(st, row).await?;
     let db = &st.db;
@@ -578,6 +615,8 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
         return Ok(());
     }
     if action == "create" && vm.is_none() && s(row, "uid").is_empty() {
+        // Quota can change while queued. This also covers retries.
+        check_deployment_quota(st, row).await?;
         if db.exec(
             "UPDATE vm_models SET touched=1 WHERE id=? AND rev=?",
             params![id, row["rev"].as_i64()],
@@ -624,6 +663,10 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
         );
     }
     if action == "start" && state == "TERMINATED" {
+        check_deployment_quota(st, row).await?;
+        if lookup(db, id)?["rev"] != row["rev"] {
+            return Ok(());
+        }
         run(row, &["compute", "instances", "start", name, &zone]).await?;
         return progress(
             db,

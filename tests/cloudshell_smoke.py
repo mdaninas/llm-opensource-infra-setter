@@ -27,6 +27,8 @@ FAKE_GCLOUD = """#!/bin/sh
 set -eu
 echo "$*" >> "$(dirname "$0")/gcloud.log"
 case "$*" in
+  'services enable cloudbilling.googleapis.com compute.googleapis.com --project=demo-project --account=dev@example.com --quiet --format=none')
+    exit 0 ;;
   'services enable compute.googleapis.com iap.googleapis.com --project=demo-project --account=dev@example.com --quiet --format=none')
     echo 'mock API permission denied' >&2
     exit 1 ;;
@@ -141,12 +143,20 @@ class CloudShellTest(unittest.TestCase):
                 client.request("/api/cloud/vms", "POST", vm, status=400, headers=preview)
                 plan = client.request("/api/cloud/vm-plan", "POST", {"model": vm["model"]}, headers=preview)
                 self.assertTrue(any(item["gpu"] == "NVIDIA L4" for item in plan["options"]))
+                check = {"project": vm["project"], "machine": "g2-standard-4", "zone": vm["zone"]}
+                client.request("/api/cloud/vm-check", "POST", check, status=400, headers=preview)
+                client.request("/api/cloud/vm-check", "POST", {**check, "project": "other-project",
+                               "zone": "us-central1-a"}, status=400, headers=preview)
+                enable = "/api/cloud/vm-check/enable"
+                client.request(enable, "POST", {**vm, "project": "other-project", "confirm": True}, status=400, headers=preview)
+                self.assertNotIn("services enable cloudbilling", log.read_text())
+                self.assertTrue(client.request(enable, "POST", {**vm, "confirm": True}, headers=preview)["enabled"])
                 client.request("/api/cloud/vms", "POST", {**vm, "confirm": True, "machine": "n1-standard-4",
                                "cpu": 4, "disk": 60, "zone": "asia-southeast2-c"}, status=400, headers=preview)
                 client.request("/api/cloud/vms", "POST", {**vm, "confirm": True, "project": "other-project"},
                                status=400, headers=preview)
                 self.assertFalse(client.request("/api/cloud/vms", headers=preview)["deployments"])
-                for path in ("/api/cloud/projects/demo-project/enable", "/api/cloud/models"):
+                for path in ("/api/cloud/projects/demo-project/enable", "/api/cloud/models", enable):
                     body = {"confirm": False, "project": "demo-project", "region": "asia-southeast2",
                             "model": "qwen2.5:0.5b", "service": "test-model"}
                     for headers in (preview, {**preview, "Sec-Fetch-Site": "same-origin"}):

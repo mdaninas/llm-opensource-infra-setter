@@ -154,11 +154,13 @@ def check_api(api, mock, legacy, password):
     plan = call("/api/cloud/vm-plan", "POST", {"model": vm_catalog["models"][0]["id"]}, headers=proxied)
     assert plan["format"] == "GGUF" and any(o["gpu"] == "NVIDIA T4" for o in plan["options"])
     call("/api/cloud/vm-plan", "POST", {"model": "https://example.org/team/model"}, status=400)
+    call("/api/cloud/vm-check", "POST", {"project": "smoke-test", "zone": "us-central1-a",
+         "machine": "g2-standard-4"}, status=400, headers=proxied)
     vm_request = {"project": "smoke-test", "name": "llm-test", "zone": "asia-southeast2-a",
                   "model": vm_catalog["models"][0]["id"], "cpu": 2, "disk": 30, "confirm": False}
     call("/api/providers", "POST", {"id": "gcp-vm-reserved", "name": "Invalid"}, status=400)
     for path, body in [("/api/cloud/models", deployment), ("/api/cloud/projects/smoke-test/enable", {"confirm": False}),
-                       ("/api/cloud/vms", vm_request)]:
+                       ("/api/cloud/vm-check/enable", vm_request), ("/api/cloud/vms", vm_request)]:
         response = call(path, "POST", body, status=400, headers=proxied)
         assert "Konfirmasikan" in response["error"]
         for site in ("same-site", "cross-site", "none"):

@@ -249,6 +249,15 @@
   font-variant-numeric: tabular-nums;
 }
 .vm-prices strong { font-size: 16px; }
+.vm-check { margin-top: 12px; font-size: 13px; }
+.vm-check .actions { margin-top: 10px; flex-wrap: wrap; }
+.vm-quota {
+  margin: 12px 0 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.vm-quota strong { display: block; margin-bottom: 4px; }
 .vm-advanced summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 .vm-advanced > :not(summary) { margin-top: 10px; }
 .cloud-spec p {

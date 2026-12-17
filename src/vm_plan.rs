@@ -12,7 +12,7 @@ pub const PRESETS: &[(&str, f64, u32)] = &[
     ("Qwen/Qwen2.5-3B-Instruct-GGUF", 3.1, 2),
     ("bartowski/Qwen2.5-7B-Instruct-GGUF", 7.62, 4),
 ];
-// USD/hour for Linux on demand. T4 uses a separate $0.35 GPU allowance.
+// Offline preview only. USD/hour for Linux on demand. T4 uses a separate $0.35 GPU allowance.
 pub const REGIONS: &[(&str, &str, f64)] = &[
     ("asia-southeast2", "Jakarta", 0.0901),
     ("asia-southeast1", "Singapura", 0.0827),
@@ -24,7 +24,7 @@ pub const CPUS: &[u32] = &[2, 4, 8, 16];
 pub struct Choice {
     pub machine: String,
     pub cpu: u32,
-    ram: u32,
+    pub ram: u32,
     gpu: &'static str,
     vram: u32,
     pub disk: u32,
@@ -43,31 +43,13 @@ pub struct Plan {
     vram: u32,
     pub options: Vec<Choice>,
 }
-impl Plan {
-    fn build(repo: &str, revision: &str, file: &str, weights: f64, gguf: bool) -> ApiResult<Self> {
-        if !weights.is_finite() || weights <= 0.0 || weights > 64.0 {
-            return Err(bad(
-                "Bobot terlalu besar atau tidak diketahui. Coba versi GGUF yang lebih kecil.",
-            ));
-        }
-        let vram = if gguf {
-            weights * 1.15 + 1.5
-        } else {
-            weights * 1.12 + 3.0
-        };
-        let ram = (vram + 2.0).ceil() as u32;
-        let vram = vram.ceil() as u32;
-        let mut options = Vec::new();
-        let base_disk = (weights * 1.25).ceil() as u32;
-        // Use conservative memory headroom for drivers and runtime workspaces.
-        for (i, (region, _, rate)) in REGIONS.iter().enumerate() {
-            let mut add = |machine: String,
-                           cpu,
-                           mem,
-                           gpu: &'static str,
-                           capacity: u32,
-                           price,
-                           zones: &str| {
+fn choices(weights: f64, ram: u32, vram: u32, gguf: bool) -> Vec<Choice> {
+    let mut options = Vec::new();
+    let base_disk = (weights * 1.25).ceil() as u32;
+    // Use conservative memory headroom for drivers and runtime workspaces.
+    for (i, (region, _, rate)) in REGIONS.iter().enumerate() {
+        let mut add =
+            |machine: String, cpu, mem, gpu: &'static str, capacity: u32, price, zones: &str| {
                 let enough = if capacity == 0 {
                     gguf && mem >= ram && (cpu >= 4 || weights <= 3.0)
                 } else {
@@ -94,59 +76,85 @@ impl Plan {
                     zones: zones.chars().map(|z| format!("{region}-{z}")).collect(),
                 });
             };
-            for &cpu in CPUS {
-                add(
-                    format!("e2-standard-{cpu}"),
-                    cpu,
-                    cpu * 4,
-                    "",
-                    0,
-                    rate * cpu as f64 / 2.0,
-                    "abc",
-                );
-            }
-            let t4 = [0.2555, 0.2344, 0.19][i];
-            for cpu in [4, 8] {
-                add(
-                    format!("n1-standard-{cpu}"),
-                    cpu,
-                    cpu * 15 / 4,
-                    "NVIDIA T4",
-                    16,
-                    t4 * cpu as f64 / 4.0 + 0.35,
-                    ["ab", "abc", "abc"][i],
-                );
-            }
-            if i > 0 {
-                add(
-                    "g2-standard-4".into(),
-                    4,
-                    16,
-                    "NVIDIA L4",
-                    24,
-                    [0.0, 0.872, 0.7068][i],
-                    "abc",
-                );
-                add(
-                    "g2-standard-8".into(),
-                    8,
-                    32,
-                    "NVIDIA L4",
-                    24,
-                    [0.0, 1.053, 0.8536][i],
-                    "abc",
-                );
-                add(
-                    "a2-highgpu-1g".into(),
-                    12,
-                    85,
-                    "NVIDIA A100",
-                    40,
-                    [0.0, 4.014, 3.673][i],
-                    if i == 1 { "ac" } else { "abc" },
-                );
-            }
+        for &cpu in CPUS {
+            add(
+                format!("e2-standard-{cpu}"),
+                cpu,
+                cpu * 4,
+                "",
+                0,
+                rate * cpu as f64 / 2.0,
+                "abc",
+            );
         }
+        let t4 = [0.2555, 0.2344, 0.19][i];
+        for cpu in [4, 8] {
+            add(
+                format!("n1-standard-{cpu}"),
+                cpu,
+                cpu * 15 / 4,
+                "NVIDIA T4",
+                16,
+                t4 * cpu as f64 / 4.0 + 0.35,
+                ["ab", "abc", "abc"][i],
+            );
+        }
+        if i > 0 {
+            add(
+                "g2-standard-4".into(),
+                4,
+                16,
+                "NVIDIA L4",
+                24,
+                [0.0, 0.872, 0.7068][i],
+                "abc",
+            );
+            add(
+                "g2-standard-8".into(),
+                8,
+                32,
+                "NVIDIA L4",
+                24,
+                [0.0, 1.053, 0.8536][i],
+                "abc",
+            );
+            add(
+                "a2-highgpu-1g".into(),
+                12,
+                85,
+                "NVIDIA A100",
+                40,
+                [0.0, 4.014, 3.673][i],
+                if i == 1 { "ac" } else { "abc" },
+            );
+        }
+    }
+    options
+}
+
+// Reuse the server catalog without a minimum model size for price lookups.
+pub fn machine(machine: &str, zone: &str) -> ApiResult<Choice> {
+    choices(0.0, 0, 0, true)
+        .into_iter()
+        .find(|c| c.machine == machine && c.zones.iter().any(|z| z == zone))
+        .ok_or_else(|| bad("Mesin atau zona tidak didukung."))
+}
+
+impl Plan {
+    fn build(repo: &str, revision: &str, file: &str, weights: f64, gguf: bool) -> ApiResult<Self> {
+        if !weights.is_finite() || weights <= 0.0 || weights > 64.0 {
+            return Err(bad(
+                "Bobot terlalu besar atau tidak diketahui. Coba versi GGUF yang lebih kecil.",
+            ));
+        }
+        let vram = if gguf {
+            weights * 1.15 + 1.5
+        } else {
+            weights * 1.12 + 3.0
+        };
+        let ram = (vram + 2.0).ceil() as u32;
+        let vram = vram.ceil() as u32;
+        let options = choices(weights, ram, vram, gguf);
         if options.is_empty() {
             return Err(bad(
                 "Kebutuhan memori melampaui mesin yang didukung. Pilih GGUF terkuantisasi atau model yang lebih kecil.",

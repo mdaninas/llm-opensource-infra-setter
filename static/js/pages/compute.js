@@ -21,10 +21,15 @@ export function recommend(data, mode = 'auto', region = '') {
   return available.find(c => Boolean(c.gpu) === wantGpu) || available[0];
 }
 
-export function vmCost(machine, disk) {
-  const diskMonth = disk * (inRegion(machine, 'us-central1') ? 0.10 : 0.14);
-  const hourly = machine.rate + 0.005 + diskMonth / 730;
+export function vmCost(machine, disk, rates) {
+  // Offline rates are only used for a local preview without a Cloud Shell project.
+  const diskMonth = disk * (rates ? rates.disk : (inRegion(machine, 'us-central1') ? 0.10 : 0.14));
+  const hourly = (rates ? rates.compute + rates.gpu + rates.ipv4 : machine.rate + 0.005) + diskMonth / 730;
   return { diskMonth, hourly };
+}
+
+export function readyToDeploy(machine, check) {
+  return !!check?.rates && (!machine.gpu || check.quota?.remaining >= 1);
 }
 
 export function computeModels(ctx, inventoryChanged = () => {}) {
@@ -149,10 +154,12 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       project ? group(submit) : null);
     const modal = dialog('Buat VM Compute Engine', form);
     modal.classList.add('vm-dialog');
-    let saving = false, data, current, source, pending, request;
+    let saving = false, data, current, source, pending, request, check, checking;
     function cancel() {
       clearTimeout(pending);
       request?.abort();
+      checking?.abort();
+      check = null;
     }
     modal.addEventListener('close', cancel, { once: true });
     signal.addEventListener('abort', () => modal.close(), { once: true });
@@ -160,12 +167,75 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       consent.checked = false;
       submit.disabled = true;
     }
+    async function checkCloud(enable = false) {
+      checking?.abort();
+      check = null;
+      reset();
+      display();
+      if (!project || !current) return;
+      const controller = checking = new AbortController();
+      const options = { method: 'POST', signal: controller.signal };
+      const body = { project, machine: current.machine, zone: zone.value };
+      try {
+        if (enable) {
+          plan.querySelector('.vm-check').textContent = 'Mengaktifkan API lalu memeriksa ulang…';
+          await api('/cloud/vm-check/enable', { ...options, body: { project, confirm: true } });
+        }
+        const result = await api('/cloud/vm-check', { ...options, body });
+        if (!controller.signal.aborted) check = result;
+      } catch (err) {
+        if (!controller.signal.aborted) check = { error: err.message };
+      }
+      if (!controller.signal.aborted) display();
+    }
+    function renderCheck(cost) {
+      const result = el('div', { class: 'vm-check' });
+      if (project && !check) {
+        result.textContent = current.gpu ? 'Memeriksa harga dan kuota GPU di GCP…' : 'Mengambil harga dari GCP…';
+        return result;
+      }
+      if (cost) {
+        result.append(
+          el('small', {}, project ? 'Harga publik Google Cloud · ' + new Date(check.checked_at * 1000).toLocaleTimeString('id-ID')
+            : 'Simulasi tarif lokal · Harga GCP dan kuota tersedia di Cloud Shell'),
+          el('div', { class: 'vm-prices' }, [['Jam', cost.hourly, 3], ['24 jam', cost.hourly * 24, 2], ['730 jam', cost.hourly * 730, 2]]
+            .map(([unit, value, digits]) => el('div', {}, el('small', {}, unit), el('strong', {}, 'US$' + value.toFixed(digits))))),
+          el('small', {}, 'Perkiraan termasuk mesin, IPv4 dan disk. Disk saat mati ≈ US$' + cost.diskMonth.toFixed(2) +
+            '/bulan. Di luar transfer data, diskon dan pajak.'));
+      }
+      if (!project) return result;
+      const error = message => result.append(el('p', { class: 'inline-error' }, message));
+      if (check.error) error(check.error);
+      if (check.price_error) error('Harga belum tersedia. ' + check.price_error);
+      if (check.quota_error) error('Kuota GPU belum terverifikasi. ' + check.quota_error);
+      if (current.gpu && check.quota) {
+        const { regional, global, remaining } = check.quota;
+        const line = q => q.remaining + ' tersisa dari ' + q.limit + ' · ' + q.usage + ' terpakai';
+        result.append(el('div', { class: 'vm-quota' },
+          el('strong', {}, 'Kuota ' + current.gpu + ' · ' + remaining + ' tersedia'),
+          el('small', {}, region.value + ' · ' + line(regional)),
+          el('small', {}, 'Semua region · ' + line(global))));
+        if (remaining < 1) error(global.remaining < 1 ? 'Kuota global habis. Deploy memerlukan 1 GPU.' :
+          'Perlu 1 GPU. Pilih region atau jenis GPU lain, lalu periksa kembali.');
+        else result.append(el('small', {}, 'Kuota cukup untuk 1 GPU. Kapasitas zona dapat berubah.'));
+      }
+      const actions = group(button('Periksa lagi', 'refresh', () => checkCloud(), 'small'));
+      if (check.can_enable) actions.append(button('Aktifkan API harga dan kuota', 'plus', () => {
+        actions.replaceChildren(
+          el('p', {}, 'Aktifkan Cloud Billing API dan Compute Engine API untuk ' + project + '? Langkah ini tidak membuat VM.'),
+          button('Ya, aktifkan API', 'check', () => checkCloud(true), 'small primary'),
+          button('Batal', null, display, 'small'));
+      }, 'small'));
+      result.append(actions);
+      return result;
+    }
     function display() {
       if (!data || !current) return;
       const size = disk.valueAsNumber;
       const valid = disk.checkValidity();
-      const cost = vmCost(current, valid ? size : current.disk);
-      submit.disabled = !project || saving || !consent.checked || !valid;
+      const cost = project && !check?.rates ? null : vmCost(current, valid ? size : current.disk, check?.rates);
+      consent.disabled = saving || !readyToDeploy(current, check);
+      submit.disabled = !project || consent.disabled || !consent.checked || !valid;
       const gpu = current.gpu ? current.gpu + ' · ' + current.vram + ' GiB VRAM' : 'CPU';
       const runtime = data.format === 'GGUF' ? 'Ollama' : 'vLLM';
       plan.replaceChildren(
@@ -176,10 +246,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         el('p', {}, data.format + ' · Bobot ≈ ' + data.weights.toFixed(2) + ' GiB · Kebutuhan ≈ ' +
           (current.gpu ? data.vram + ' GiB VRAM' : data.ram + ' GiB RAM') + ' · 2.048 token'),
         ...(data.format === 'GGUF' ? [el('p', {}, data.file)] : []),
-        el('div', { class: 'vm-prices' }, [['Jam', cost.hourly, 3], ['24 jam', cost.hourly * 24, 2], ['730 jam', cost.hourly * 730, 2]]
-          .map(([unit, value, digits]) => el('div', {}, el('small', {}, unit), el('strong', {}, 'US$' + value.toFixed(digits))))),
-        el('small', {}, 'Perkiraan termasuk mesin, IPv4 dan disk. Disk saat mati ≈ US$' + cost.diskMonth.toFixed(2) +
-          '/bulan. Belum termasuk transfer data dan pajak.' + (current.gpu ? ' Perlu kuota dan kapasitas GPU di zona ini.' : '')),
+        renderCheck(cost),
         ...(valid ? [] : [el('p', { class: 'inline-error' }, 'Pilih disk ' + current.disk + '–200 GB.')]));
     }
     function chooseMachine() {
@@ -187,7 +254,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       current = data.options.find(c => c.machine === machine.value && inRegion(c, region.value));
       zone.replaceChildren(...current.zones.map(z => opt(z, z)));
       disk.min = disk.value = current.disk;
-      display();
+      checkCloud();
     }
     function chooseRegion() {
       const pick = recommend(data, mode.value, region.value);
@@ -236,7 +303,8 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     mode.onchange = recommendRegion;
     region.onchange = chooseRegion;
     machine.onchange = chooseMachine;
-    disk.oninput = zone.onchange = name.oninput = () => { reset(); display(); };
+    zone.onchange = () => checkCloud();
+    disk.oninput = name.oninput = () => { reset(); display(); };
     consent.onchange = display;
     lookup(0);
     form.onsubmit = async event => {
@@ -254,7 +322,12 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         render({ ...catalog, deployments: [row, ...catalog.deployments.filter(r => r.id !== row.id)] });
         rows.scrollIntoView({ block: 'nearest' });
         await refresh();
-      } catch (err) { if (!signal.aborted) notify(err.message, true); }
+      } catch (err) {
+        if (!signal.aborted) {
+          notify(err.message, true);
+          if (modal.open) checkCloud();
+        }
+      }
       finally {
         saving = false;
         controls.forEach(c => { c.disabled = false; });
