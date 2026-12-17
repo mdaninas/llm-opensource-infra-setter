@@ -3,6 +3,10 @@ set -Eeuo pipefail
 umask 022
 model='@MODEL@'
 image='@IMAGE@'
+gpu='@GPU@'
+revision='@REVISION@'
+# Official linux/amd64 vllm/vllm-openai:v0.35.0
+vllm='docker.io/vllm/vllm-openai@sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff'
 stage=installing
 
 report() {
@@ -11,12 +15,48 @@ report() {
 }
 trap 'report "failed-$stage"' ERR
 report "$stage"
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+if [[ "$gpu" == yes ]]; then
+  stage=drivers
+  report "$stage"
+  if ! nvidia-smi -L >/dev/null 2>&1; then
+    apt-get -o Acquire::Retries=3 update
+    apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
+      "linux-headers-$(uname -r)" nvidia-headless-580-server nvidia-utils-580-server
+    if ! modprobe nvidia || ! nvidia-smi -L; then
+      # A first boot with nouveau loaded can require a single driver reboot.
+      if [[ ! -e /var/lib/llmd-driver-reboot ]]; then
+        touch /var/lib/llmd-driver-reboot
+        systemctl reboot
+        exit 0
+      fi
+      false
+    fi
+  fi
+  nvidia-smi --query-gpu=name --format=csv,noheader | grep -E 'T4|L4|A100'
+  stage=installing
+  report "$stage"
+fi
 if ! command -v docker >/dev/null || ! command -v nginx >/dev/null; then
-  export DEBIAN_FRONTEND=noninteractive
   apt-get -o Acquire::Retries=3 update
   apt-get -o DPkg::Lock::Timeout=180 install -y --no-install-recommends docker.io nginx-light ca-certificates
 fi
 systemctl enable --now docker
+device=()
+if [[ "$gpu" == yes ]]; then
+  if ! command -v nvidia-ctk >/dev/null; then
+    apt-get -o DPkg::Lock::Timeout=180 install -y --no-install-recommends gnupg
+    curl -fsSL --retry 3 https://nvidia.github.io/libnvidia-container/gpgkey |
+      gpg --batch --yes --dearmor -o /usr/share/keyrings/nvidia-container-toolkit.gpg
+    echo 'deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /' > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+    apt-get -o Acquire::Retries=3 update
+    apt-get -o DPkg::Lock::Timeout=180 install -y nvidia-container-toolkit
+  fi
+  nvidia-ctk runtime configure --runtime=docker
+  systemctl restart docker
+  device=(--gpus all)
+fi
 umask 077
 # The model manager is loopback only. IAP clients can access inference and discovery.
 cat >/etc/nginx/sites-available/llmd <<'CONF'
@@ -42,8 +82,38 @@ ln -sf /etc/nginx/sites-available/llmd /etc/nginx/sites-enabled/llmd
 nginx -t
 systemctl enable --now nginx
 systemctl reload nginx
+if [[ "$model" != hf.co/* ]]; then
+  # Only pinned public Safetensors. The inference container runs offline and
+  # never opts into a repository's custom Python code.
+  stage=downloading
+  report "$stage"
+  if ! docker container inspect llmd >/dev/null 2>&1; then
+    timeout 1800 docker run --rm -v llmd-weights:/weights --entrypoint python3 "$vllm" \
+      -c 'from huggingface_hub import snapshot_download
+import sys
+snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir="/weights",
+    allow_patterns=["model*.safetensors", "*.json", "*.model", "*.tiktoken", "*.txt", "*.jinja"],
+    ignore_patterns=["*/*"])' "$model" "$revision"
+    docker run -d --name llmd --restart unless-stopped --network host --shm-size=2g --gpus all \
+      -v llmd-weights:/weights:ro -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 "$vllm" \
+      /weights --served-model-name "$model" --host 127.0.0.1 --port 11434 \
+      --load-format safetensors --max-model-len 2048 --max-num-seqs 1 --enforce-eager
+  else
+    docker start llmd
+  fi
+  stage=starting
+  report "$stage"
+  for i in {1..120}; do
+    if curl -fsS --max-time 5 http://127.0.0.1:11434/health >/dev/null; then
+      report ready
+      exit 0
+    fi
+    sleep 5
+  done
+  false
+fi
 if ! docker container inspect llmd >/dev/null 2>&1; then
-  docker run -d --name llmd --restart unless-stopped --network host \
+  docker run -d --name llmd --restart unless-stopped --network host "${device[@]}" \
     -v llmd-models:/root/.ollama -e OLLAMA_HOST=127.0.0.1:11434 \
     -e OLLAMA_CONTEXT_LENGTH=2048 -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_NO_CLOUD=1 "$image"
 else
@@ -64,4 +134,8 @@ report "$stage"
 curl -fsS --max-time 300 -H 'Content-Type: application/json' \
   -d "{\"model\":\"$model\",\"stream\":false,\"keep_alive\":\"10m\"}" \
   http://127.0.0.1:11434/api/generate >/dev/null
+if [[ "$gpu" == yes ]]; then
+  curl -fsS http://127.0.0.1:11434/api/ps |
+    python3 -c 'import json,sys; sys.exit(0 if any(m.get("size_vram",0)>0 for m in json.load(sys.stdin)["models"]) else 1)'
+fi
 report ready

@@ -15,6 +15,7 @@ mod gcp;
 mod instances;
 mod providers;
 mod system;
+mod vm_plan;
 
 use axum::{
     Json,

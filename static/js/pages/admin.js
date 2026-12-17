@@ -60,7 +60,7 @@ export async function providerPage(view, ctx) {
           token.value = '';
           modal.close();
           await refresh();
-          notify('Hugging Face aktif. Pilih model di Chat, Arena, atau Batch.');
+          notify('Hugging Face aktif. Pilih model di Chat.');
         } finally {
           save.disabled = false;
         }

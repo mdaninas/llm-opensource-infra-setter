@@ -21,18 +21,7 @@ use tokio::{
 const BASE: &str = "https://compute.googleapis.com/compute/v1/projects";
 const PUBLIC: &str = "SELECT id,project,name,zone,machine,disk,model,status,message,created_at,
     uid!='' AS provisioned, CASE WHEN status='ready' THEN 'gcp-vm-'||id END AS provider_id FROM vm_models";
-const MODELS: &[(&str, f64, u32)] = &[
-    ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 0.50, 2),
-    ("Qwen/Qwen2.5-1.5B-Instruct-GGUF", 1.55, 2),
-    ("Qwen/Qwen2.5-3B-Instruct-GGUF", 3.1, 2),
-    ("bartowski/Qwen2.5-7B-Instruct-GGUF", 7.62, 4),
-];
-const REGIONS: &[(&str, &str, f64)] = &[
-    ("asia-southeast2", "Jakarta", 0.0901),
-    ("asia-southeast1", "Singapura", 0.0827),
-    ("us-central1", "Iowa", 0.0670),
-];
-const CPUS: &[u32] = &[2, 4, 8, 16];
+use crate::vm_plan::{self, CPUS, PRESETS as MODELS, REGIONS};
 type Reply = ApiResult<Json<Value>>;
 pub type Tunnels = Mutex<HashMap<String, (Child, u16)>>;
 
@@ -48,6 +37,18 @@ fn schema(db: &db::Db) -> rusqlite::Result<()> {
         UNIQUE(project,zone,name))",
         [],
     )?;
+    if db
+        .query_one(
+            "SELECT 1 FROM pragma_table_info('vm_models') WHERE name='revision'",
+            [],
+        )?
+        .is_none()
+    {
+        db.exec(
+            "ALTER TABLE vm_models ADD COLUMN revision TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
     db.exec("CREATE TRIGGER IF NOT EXISTS vm_provider AFTER UPDATE OF status ON vm_models
         WHEN NEW.status='ready' BEGIN
         INSERT INTO providers(id,name,base_url,models,enabled,builtin,created_at)
@@ -112,9 +113,13 @@ pub struct Create {
     cpu: u32,
     disk: u32,
     model: String,
+    #[serde(default)]
+    machine: String,
+    #[serde(default)]
+    revision: String,
     confirm: bool,
 }
-fn validate(input: &Create) -> ApiResult<()> {
+fn validate(input: &Create, plan: &vm_plan::Plan) -> ApiResult<String> {
     if !input.confirm {
         return Err(bad("Konfirmasikan pembuatan VM, aktivasi API, dan biaya."));
     }
@@ -125,38 +130,46 @@ fn validate(input: &Create) -> ApiResult<()> {
     {
         return Err(bad("Project atau nama VM tidak valid."));
     }
-    let Some((region, zone)) = input.zone.rsplit_once('-') else {
-        return Err(bad("Zona tidak valid."));
+    if input.revision != plan.revision {
+        return Err(bad(
+            "Revisi berubah. Baca ulang model untuk memperbarui estimasi.",
+        ));
+    }
+    let machine = if input.machine.is_empty() {
+        format!("e2-standard-{}", input.cpu)
+    } else {
+        input.machine.clone()
     };
-    if !REGIONS.iter().any(|r| r.0 == region) || !matches!(zone, "a" | "b" | "c") {
-        return Err(bad("Zona tidak tersedia."));
+    if !plan.options.iter().any(|c| {
+        c.machine == machine
+            && c.cpu == input.cpu
+            && c.zones.contains(&input.zone)
+            && (c.disk..=200).contains(&input.disk)
+    }) {
+        return Err(bad(
+            "Mesin, zona atau disk tidak cocok dengan kebutuhan model.",
+        ));
     }
-    let (_, _, min) = MODELS
-        .iter()
-        .find(|m| m.0 == input.model)
-        .ok_or_else(|| bad("Pilih model GGUF dari katalog."))?;
-    if !CPUS.contains(&input.cpu) || input.cpu < *min || !(30..=200).contains(&input.disk) {
-        return Err(bad("Periksa ukuran CPU dan disk VM."));
-    }
-    Ok(())
+    Ok(machine)
 }
 
-fn enqueue(db: &db::Db, input: &Create, account: &str) -> ApiResult<Value> {
+fn enqueue(db: &db::Db, input: &Create, account: &str, plan: &vm_plan::Plan) -> ApiResult<Value> {
+    let machine = validate(input, plan)?;
     let id = db::new_id();
     let count = db.exec(
-        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
+        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at,revision)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
         params![
             id,
             input.project,
             account,
             input.name,
             input.zone,
-            format!("e2-standard-{}", input.cpu),
+            machine,
             input.disk,
-            format!("hf.co/{}:Q4_K_M", input.model),
+            plan.model,
             hex::encode(rand::random::<[u8; 32]>()),
-            db::now()
+            db::now(), plan.revision
         ],
     )?;
     if count == 0 {
@@ -166,12 +179,15 @@ fn enqueue(db: &db::Db, input: &Create, account: &str) -> ApiResult<Value> {
         .ok_or_else(|| not_found("VM tidak ditemukan."))
 }
 pub async fn create(State(st): State<Shared>, Json(input): Json<Create>) -> Reply {
-    validate(&input)?;
+    if !input.confirm {
+        return Err(bad("Konfirmasikan pembuatan VM, aktivasi API, dan biaya."));
+    }
     let (project, account) = identity(&st).await?;
     if input.project != project {
         return Err(host_error());
     }
-    enqueue(&st.db, &input, &account).map(Json)
+    let plan = vm_plan::resolve(&st, &input.model).await?;
+    enqueue(&st.db, &input, &account, &plan).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -298,9 +314,14 @@ async fn firewall(st: &Shared, row: &Value, remove: bool) -> ApiResult<()> {
     Ok(())
 }
 
+fn gpu(row: &Value) -> bool {
+    !s(row, "machine").starts_with("e2-")
+}
 fn startup(row: &Value) -> String {
     include_str!("vm-startup.sh")
         .replace("@MODEL@", s(row, "model"))
+        .replace("@GPU@", if gpu(row) { "yes" } else { "no" })
+        .replace("@REVISION@", s(row, "revision"))
         .replace("@KEY@", s(row, "secret"))
         .replace("@IMAGE@", crate::cloud_run::IMAGE)
 }
@@ -322,30 +343,44 @@ async fn provision(st: &Shared, row: &Value) -> ApiResult<()> {
         .open(&file)
         .and_then(|mut f| f.write_all(startup(row).as_bytes()))
         .map_err(|_| bad("Tidak dapat menyiapkan skrip VM."))?;
-    let result = run(
-        row,
-        &[
-            "compute",
-            "instances",
-            "create",
-            s(row, "name"),
-            &format!("--zone={}", s(row, "zone")),
-            &format!("--machine-type={}", s(row, "machine")),
-            "--image-project=debian-cloud",
-            "--image-family=debian-12",
-            "--network=default",
-            "--no-service-account",
-            "--no-scopes",
-            "--boot-disk-type=pd-balanced",
-            "--boot-disk-auto-delete",
-            &format!("--boot-disk-size={}GB", row["disk"]),
-            &format!("--labels=llmd-vm={id}"),
-            &format!("--tags=llmd-{id}"),
-            "--metadata=enable-guest-attributes=TRUE,block-project-ssh-keys=TRUE",
-            &format!("--metadata-from-file=startup-script={}", file.display()),
-        ],
-    )
-    .await;
+    let zone = format!("--zone={}", s(row, "zone"));
+    let machine = format!("--machine-type={}", s(row, "machine"));
+    let disk = format!("--boot-disk-size={}GB", row["disk"]);
+    let label = format!("--labels=llmd-vm={id}");
+    let tag = format!("--tags=llmd-{id}");
+    let metadata = format!("--metadata-from-file=startup-script={}", file.display());
+    let mut args = vec![
+        "compute",
+        "instances",
+        "create",
+        s(row, "name"),
+        &zone,
+        &machine,
+        "--network=default",
+        "--no-service-account",
+        "--no-scopes",
+        "--boot-disk-type=pd-balanced",
+        "--boot-disk-auto-delete",
+        &disk,
+        &label,
+        &tag,
+        "--metadata=enable-guest-attributes=TRUE,block-project-ssh-keys=TRUE",
+        &metadata,
+    ];
+    if gpu(row) {
+        args.extend([
+            "--image-project=ubuntu-os-cloud",
+            "--image-family=ubuntu-2404-lts-amd64",
+            "--maintenance-policy=TERMINATE",
+        ]);
+        // G2 and A2 machines include a fixed accelerator. N1 requires an attachment.
+        if s(row, "machine").starts_with("n1-") {
+            args.push("--accelerator=type=nvidia-tesla-t4,count=1");
+        }
+    } else {
+        args.extend(["--image-project=debian-cloud", "--image-family=debian-12"]);
+    }
+    let result = run(row, &args).await;
     let _ = std::fs::remove_file(file);
     result
 }
@@ -629,7 +664,10 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
     let since = row["stage_since"].as_f64().unwrap_or_default();
     if since > 0.0
         && (stage == row["status"] || (stage.is_empty() && row["status"] == "installing"))
-        && matches!(stage, "" | "installing" | "starting" | "downloading")
+        && matches!(
+            stage,
+            "" | "drivers" | "installing" | "starting" | "downloading"
+        )
         && db::now() - since
             > if stage == "downloading" {
                 2100.0
@@ -668,14 +706,21 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
                 ))
             }
         }
-        "installing" | "downloading" | "starting" => progress(db, row, "watch", stage, "", 5.0),
+        "drivers" | "installing" | "downloading" | "starting" => {
+            progress(db, row, "watch", stage, "", 5.0)
+        }
+        "failed-drivers" => Err(bad(
+            "Driver NVIDIA atau NVIDIA Container Toolkit gagal. Cek kuota dan kompatibilitas GPU.",
+        )),
         "failed-installing" => Err(bad(
             "Instalasi Docker atau Ollama gagal. Periksa akses internet VM.",
         )),
         "failed-downloading" => Err(bad(
-            "Unduhan model GGUF gagal. Periksa jaringan dan ruang disk.",
+            "Unduhan model gagal. Periksa akses publik, jaringan, dan ruang disk.",
         )),
-        "failed-starting" => Err(bad("Model gagal dimuat. Periksa kapasitas RAM VM.")),
+        "failed-starting" => Err(bad(
+            "Model gagal dimuat. Periksa kompatibilitas runtime serta kapasitas RAM dan VRAM.",
+        )),
         _ => progress(
             db,
             row,
@@ -748,13 +793,21 @@ mod tests {
             cpu: 2,
             disk: 30,
             model: MODELS[0].0.into(),
+            machine: String::new(),
+            revision: String::new(),
             confirm: true,
         }
     }
     fn fixture() -> (db::Db, Value) {
         let db = db::Db::open(std::path::Path::new(":memory:")).unwrap();
         schema(&db).unwrap();
-        let public = enqueue(&db, &input(), "dev@example.com").unwrap();
+        let public = enqueue(
+            &db,
+            &input(),
+            "dev@example.com",
+            &vm_plan::preset(MODELS[0].0).unwrap(),
+        )
+        .unwrap();
         assert_eq!(public["status"], "creating");
         assert!(public.get("secret").is_none() && public.get("account").is_none());
         let row = lookup(&db, s(&public, "id")).unwrap();
@@ -762,7 +815,7 @@ mod tests {
     }
     #[test]
     fn validate_before_provisioning() {
-        assert!(validate(&input()).is_ok());
+        assert!(validate(&input(), &vm_plan::preset(MODELS[0].0).unwrap()).is_ok());
         for invalid in [
             Create {
                 confirm: false,
@@ -786,13 +839,24 @@ mod tests {
                 ..input()
             },
         ] {
-            assert!(validate(&invalid).is_err());
+            assert!(
+                vm_plan::preset(&invalid.model)
+                    .is_none_or(|plan| validate(&invalid, &plan).is_err())
+            );
         }
     }
     #[test]
     fn startup_and_identity_are_scoped_to_the_deployment() {
         let (db, mut row) = fixture();
-        assert!(enqueue(&db, &input(), "dev@example.com").is_err());
+        assert!(
+            enqueue(
+                &db,
+                &input(),
+                "dev@example.com",
+                &vm_plan::preset(MODELS[0].0).unwrap()
+            )
+            .is_err()
+        );
         let script = startup(&row);
         assert!(script.contains("hf.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M"));
         assert!(script.contains("127.0.0.1:11434") && script.contains("35.235.240.0/20"));

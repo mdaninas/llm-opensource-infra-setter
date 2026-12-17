@@ -1,16 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { vmPlan } from '../static/js/pages/compute.js';
+import { recommend, vmCost } from '../static/js/pages/compute.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
 const base = { ...example, bits: 16, tokens: 8192, parallel: 1, capacity: 24, reserve: 15 };
-test('Compute Engine estimates include disk and IP and enforce minimum resources', () => {
-  const model = { params: 7.62, min: 4 }, region = { id: 'asia-southeast2', rate: 0.0901 };
-  const plan = vmPlan(model, region, 4, 30);
-  assert.ok(plan.fits && plan.hourly > 2 * region.rate + 0.005 && plan.diskMonth > 0);
-  assert.equal(vmPlan(model, region, 2, 30).fits, false);
-  assert.equal(vmPlan(model, region, 4, 20).fits, false);
-  assert.ok(vmPlan(model, region, 8, 60).hourly > plan.hourly);
+test('recommend a compatible GPU for larger models with regional and CPU overrides', () => {
+  const cpu = { gpu: '', zones: ['asia-southeast2-a'], rate: 0.09 };
+  const t4 = { gpu: 'T4', zones: ['asia-southeast2-b'], rate: 0.6 };
+  const l4 = { gpu: 'L4', zones: ['asia-southeast1-b'], rate: 0.87 };
+  const plan = { format: 'GGUF', weights: 4, options: [cpu,t4,l4] };
+  assert.equal(recommend(plan), t4);
+  assert.equal(recommend(plan, 'gpu', 'asia-southeast1'), l4);
+  assert.equal(recommend(plan, 'cpu'), cpu);
+  assert.equal(recommend({ ...plan, weights: 1 }), cpu);
+  assert.equal(recommend({ ...plan, format:'Safetensors', weights:1, options:[l4] }), l4);
+  const price = vmCost(t4, 60);
+  assert.equal(price.hourly, t4.rate + 0.005 + price.diskMonth / 730);
+  assert.ok(vmCost(t4, 80).hourly > price.hourly);
 });
 test('accepts model IDs and page links, rejects other destinations', () => {
   assert.equal(modelId('https://huggingface.co/' + example.id + '/'), example.id);

@@ -151,6 +151,9 @@ def check_api(api, mock, legacy, password):
     proxied = {"Origin": "https://8080-cs-preview.cloudshell.dev", "Sec-Fetch-Site": "same-origin"}
     vm_catalog = call("/api/cloud/vms")
     assert not vm_catalog["deployments"] and len(vm_catalog["models"]) >= 4
+    plan = call("/api/cloud/vm-plan", "POST", {"model": vm_catalog["models"][0]["id"]}, headers=proxied)
+    assert plan["format"] == "GGUF" and any(o["gpu"] == "NVIDIA T4" for o in plan["options"])
+    call("/api/cloud/vm-plan", "POST", {"model": "https://example.org/team/model"}, status=400)
     vm_request = {"project": "smoke-test", "name": "llm-test", "zone": "asia-southeast2-a",
                   "model": vm_catalog["models"][0]["id"], "cpu": 2, "disk": 30, "confirm": False}
     call("/api/providers", "POST", {"id": "gcp-vm-reserved", "name": "Invalid"}, status=400)

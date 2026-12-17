@@ -139,6 +139,10 @@ class CloudShellTest(unittest.TestCase):
                 vm = {"project": "demo-project", "name": "llm-test", "zone": "asia-southeast2-a",
                       "model": catalog["models"][0]["id"], "cpu": 2, "disk": 30, "confirm": False}
                 client.request("/api/cloud/vms", "POST", vm, status=400, headers=preview)
+                plan = client.request("/api/cloud/vm-plan", "POST", {"model": vm["model"]}, headers=preview)
+                self.assertTrue(any(item["gpu"] == "NVIDIA L4" for item in plan["options"]))
+                client.request("/api/cloud/vms", "POST", {**vm, "confirm": True, "machine": "n1-standard-4",
+                               "cpu": 4, "disk": 60, "zone": "asia-southeast2-c"}, status=400, headers=preview)
                 client.request("/api/cloud/vms", "POST", {**vm, "confirm": True, "project": "other-project"},
                                status=400, headers=preview)
                 self.assertFalse(client.request("/api/cloud/vms", headers=preview)["deployments"])

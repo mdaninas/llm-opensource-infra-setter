@@ -1,0 +1,381 @@
+//! Resolve public model metadata and size a single-user inference VM.
+use crate::{ApiResult, Shared, bad};
+use axum::{Json, extract::State};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+const GIB: f64 = 1073741824.0;
+pub const PRESETS: &[(&str, f64, u32)] = &[
+    ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 0.50, 2),
+    ("Qwen/Qwen2.5-1.5B-Instruct-GGUF", 1.55, 2),
+    ("Qwen/Qwen2.5-3B-Instruct-GGUF", 3.1, 2),
+    ("bartowski/Qwen2.5-7B-Instruct-GGUF", 7.62, 4),
+];
+// USD/hour for Linux on demand. T4 uses a separate $0.35 GPU allowance.
+pub const REGIONS: &[(&str, &str, f64)] = &[
+    ("asia-southeast2", "Jakarta", 0.0901),
+    ("asia-southeast1", "Singapura", 0.0827),
+    ("us-central1", "Iowa", 0.0670),
+];
+pub const CPUS: &[u32] = &[2, 4, 8, 16];
+
+#[derive(Serialize)]
+pub struct Choice {
+    pub machine: String,
+    pub cpu: u32,
+    ram: u32,
+    gpu: &'static str,
+    vram: u32,
+    pub disk: u32,
+    rate: f64,
+    pub zones: Vec<String>,
+}
+#[derive(Serialize)]
+pub struct Plan {
+    pub repo: String,
+    pub model: String,
+    pub revision: String,
+    format: &'static str,
+    file: String,
+    weights: f64,
+    ram: u32,
+    vram: u32,
+    pub options: Vec<Choice>,
+}
+impl Plan {
+    fn build(repo: &str, revision: &str, file: &str, weights: f64, gguf: bool) -> ApiResult<Self> {
+        if !weights.is_finite() || weights <= 0.0 || weights > 64.0 {
+            return Err(bad(
+                "Bobot terlalu besar atau tidak diketahui. Coba versi GGUF yang lebih kecil.",
+            ));
+        }
+        let vram = if gguf {
+            weights * 1.15 + 1.5
+        } else {
+            weights * 1.12 + 3.0
+        };
+        let ram = (vram + 2.0).ceil() as u32;
+        let vram = vram.ceil() as u32;
+        let mut options = Vec::new();
+        let base_disk = (weights * 1.25).ceil() as u32;
+        // Use conservative memory headroom for drivers and runtime workspaces.
+        for (i, (region, _, rate)) in REGIONS.iter().enumerate() {
+            let mut add = |machine: String,
+                           cpu,
+                           mem,
+                           gpu: &'static str,
+                           capacity: u32,
+                           price,
+                           zones: &str| {
+                let enough = if capacity == 0 {
+                    gguf && mem >= ram && (cpu >= 4 || weights <= 3.0)
+                } else {
+                    capacity >= vram + 1 && mem >= ram && (gguf || capacity >= 24)
+                };
+                if !enough || zones.is_empty() {
+                    return;
+                }
+                let base = if !gguf {
+                    90
+                } else if capacity > 0 {
+                    50
+                } else {
+                    25
+                };
+                options.push(Choice {
+                    machine,
+                    cpu,
+                    ram: mem,
+                    gpu,
+                    vram: capacity,
+                    rate: price,
+                    disk: ((base + base_disk).div_ceil(10) * 10).max(30),
+                    zones: zones.chars().map(|z| format!("{region}-{z}")).collect(),
+                });
+            };
+            for &cpu in CPUS {
+                add(
+                    format!("e2-standard-{cpu}"),
+                    cpu,
+                    cpu * 4,
+                    "",
+                    0,
+                    rate * cpu as f64 / 2.0,
+                    "abc",
+                );
+            }
+            let t4 = [0.2555, 0.2344, 0.19][i];
+            for cpu in [4, 8] {
+                add(
+                    format!("n1-standard-{cpu}"),
+                    cpu,
+                    cpu * 15 / 4,
+                    "NVIDIA T4",
+                    16,
+                    t4 * cpu as f64 / 4.0 + 0.35,
+                    ["ab", "abc", "abc"][i],
+                );
+            }
+            if i > 0 {
+                add(
+                    "g2-standard-4".into(),
+                    4,
+                    16,
+                    "NVIDIA L4",
+                    24,
+                    [0.0, 0.872, 0.7068][i],
+                    "abc",
+                );
+                add(
+                    "g2-standard-8".into(),
+                    8,
+                    32,
+                    "NVIDIA L4",
+                    24,
+                    [0.0, 1.053, 0.8536][i],
+                    "abc",
+                );
+                add(
+                    "a2-highgpu-1g".into(),
+                    12,
+                    85,
+                    "NVIDIA A100",
+                    40,
+                    [0.0, 4.014, 3.673][i],
+                    if i == 1 { "ac" } else { "abc" },
+                );
+            }
+        }
+        if options.is_empty() {
+            return Err(bad(
+                "Kebutuhan memori melampaui mesin yang didukung. Pilih GGUF terkuantisasi atau model yang lebih kecil.",
+            ));
+        }
+        let model = if gguf {
+            format!("hf.co/{repo}:{file}")
+        } else {
+            repo.to_owned()
+        };
+        Ok(Plan {
+            repo: repo.into(),
+            revision: revision.into(),
+            file: file.into(),
+            format: if gguf { "GGUF" } else { "Safetensors" },
+            model,
+            weights,
+            ram,
+            vram,
+            options,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Lookup {
+    model: String,
+}
+fn parse(source: &str) -> ApiResult<(String, Option<String>)> {
+    let source = source.trim();
+    let path = source
+        .strip_prefix("https://huggingface.co/")
+        .unwrap_or(source)
+        .trim_end_matches('/');
+    let parts: Vec<_> = path.split('/').collect();
+    let (owner, name, file) = match parts.as_slice() {
+        [a, b] | [a, b, "tree", "main"] => (*a, *b, None),
+        [a, b, "blob" | "resolve", "main", file] if valid_gguf(file) => {
+            (*a, *b, Some(file.to_string()))
+        }
+        _ => {
+            return Err(bad(
+                "Gunakan URL publik huggingface.co/pemilik/model atau link file GGUF di main.",
+            ));
+        }
+    };
+    let valid = regex::Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$").unwrap();
+    if [owner, name].iter().any(|x| {
+        !valid.is_match(x) || x.ends_with(['.', '-']) || x.contains("..") || x.contains("--")
+    }) {
+        return Err(bad("ID model Hugging Face tidak valid."));
+    }
+    Ok((format!("{owner}/{name}"), file))
+}
+
+fn valid_gguf(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        && !lower.contains("-of-")
+        && !lower.contains("mmproj")
+        && !lower.contains("imatrix")
+        && !lower.contains("..")
+        && file.len() <= 128
+        && file.as_bytes()[0].is_ascii_alphanumeric()
+        && file
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
+    if data["private"] == true
+        || !matches!(
+            data.get("gated"),
+            None | Some(Value::Null) | Some(Value::Bool(false))
+        )
+    {
+        return Err(bad("Gunakan model publik tanpa persetujuan akses."));
+    }
+    let rev = data["sha"]
+        .as_str()
+        .filter(|v| v.len() == 40 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| bad("Revisi model tidak tersedia."))?;
+    let files = data["siblings"]
+        .as_array()
+        .ok_or_else(|| bad("Daftar berkas model tidak tersedia."))?;
+    let items = files
+        .iter()
+        .filter_map(|v| Some((v["rfilename"].as_str()?, v["size"].as_u64()?)));
+    let best = items
+        .clone()
+        .filter(|(name, size)| valid_gguf(name) && *size > 0 && file.is_none_or(|f| f == *name))
+        .min_by_key(|(name, size)| {
+            let name = name.to_ascii_lowercase();
+            (
+                ["q4_k_m", "q4_k_s", "q4_0", "q5_k_m", "q8_0"]
+                    .iter()
+                    .position(|q| name.contains(q))
+                    .unwrap_or(5),
+                *size,
+            )
+        });
+    if let Some((name, size)) = best {
+        return Plan::build(repo, rev, name, size as f64 / GIB, true);
+    }
+    if file.is_some() {
+        return Err(bad("File GGUF tunggal tidak ditemukan di main."));
+    }
+    if data["pipeline_tag"] != "text-generation" || data["config"]["auto_map"].is_object() {
+        return Err(bad(
+            "Gunakan model generasi teks publik tanpa kode kustom, atau repo GGUF satu file.",
+        ));
+    }
+    let mut total = 0u64;
+    for (name, size) in items {
+        if !name.contains('/')
+            && (name == "model.safetensors"
+                || (name.starts_with("model-") && name.ends_with(".safetensors")))
+        {
+            total = total.saturating_add(size);
+        }
+    }
+    if total == 0 {
+        return Err(bad(
+            "Tidak ada bobot Safetensors standar atau GGUF tunggal. File GGUF terpisah belum didukung.",
+        ));
+    }
+    Plan::build(repo, rev, "model.safetensors", total as f64 / GIB, false)
+}
+pub fn preset(source: &str) -> Option<Plan> {
+    let &(repo, params, _) = PRESETS.iter().find(|m| m.0 == source)?;
+    Plan::build(repo, "", "Q4_K_M", params * 0.6e9 / GIB, true).ok()
+}
+pub async fn resolve(st: &Shared, source: &str) -> ApiResult<Plan> {
+    if let Some(p) = preset(source) {
+        return Ok(p);
+    }
+    let (repo, file) = parse(source)?;
+    let mut res = st
+        .http
+        .get(format!(
+            "https://huggingface.co/api/models/{repo}?blobs=true"
+        ))
+        .timeout(Duration::from_secs(18))
+        .send()
+        .await
+        .map_err(|_| bad("Hugging Face tidak dapat dihubungi. Coba lagi."))?;
+    if !res.status().is_success() {
+        return Err(bad(format!(
+            "Hugging Face HTTP {}. Periksa link dan akses publik model.",
+            res.status().as_u16()
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|_| bad("Metadata terputus."))? {
+        if bytes.len() + chunk.len() > 4_000_000 {
+            return Err(bad("Metadata repo terlalu besar."));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let data: Value =
+        serde_json::from_slice(&bytes).map_err(|_| bad("Metadata model tidak valid."))?;
+    from_hub(&repo, file.as_deref(), &data)
+}
+pub async fn plan(State(st): State<Shared>, Json(req): Json<Lookup>) -> ApiResult<Json<Plan>> {
+    resolve(&st, &req.model).await.map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_public_hub_paths_and_safe_file_names() {
+        assert_eq!(
+            parse("https://huggingface.co/demo/test/blob/main/M.Q4_K_M.gguf").unwrap(),
+            ("demo/test".into(), Some("M.Q4_K_M.gguf".into()))
+        );
+        for bad in [
+            "https://other.test/x/y",
+            "x/../y",
+            "x/';ls",
+            "x/y?token=test",
+            "x/y/blob/main/$(id).gguf",
+            "x/y/resolve/main/part-00001-of-00002.gguf",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
+    #[test]
+    fn select_single_gguf_prefer_q4_or_explicit_and_filter_zones() {
+        let mut data = json!({"sha":"a".repeat(40),"siblings":[
+            {"rfilename":"model-Q8_0.gguf","size":8_000_000_000u64},
+            {"rfilename":"mmproj-Q4_K_M.gguf","size":1024},
+            {"rfilename":"model-Q4_K_M.gguf","size":4_000_000_000u64}]});
+        let plan = from_hub("demo/test", None, &data).unwrap();
+        assert_eq!(plan.model, "hf.co/demo/test:model-Q4_K_M.gguf");
+        assert!(
+            plan.options
+                .iter()
+                .any(|c| c.gpu == "NVIDIA T4" && c.zones.contains(&"asia-southeast2-a".to_owned()))
+        );
+        assert!(
+            plan.options
+                .iter()
+                .all(|c| c.gpu.is_empty() || !c.zones.contains(&"asia-southeast2-c".to_owned()))
+        );
+        assert!(
+            from_hub("demo/test", Some("model-Q8_0.gguf"), &data)
+                .unwrap()
+                .weights
+                > plan.weights
+        );
+        data["gated"] = json!("manual");
+        assert!(from_hub("demo/test", None, &data).is_err());
+    }
+    #[test]
+    fn safetensors_sum_shards_and_avoid_undersized_gpus() {
+        let mut data = json!({"sha":"b".repeat(40),"pipeline_tag":"text-generation","siblings":[
+            {"rfilename":"model-00001-of-00002.safetensors","size":12_000_000_000u64},
+            {"rfilename":"model-00002-of-00002.safetensors","size":10_000_000_000u64},
+            {"rfilename":"old/model.safetensors","size":99_000_000_000u64}]});
+        let plan = from_hub("demo/test", None, &data).unwrap();
+        assert!(plan.weights > 20.0 && plan.weights < 21.0);
+        assert!(
+            plan.options
+                .iter()
+                .all(|c| c.gpu == "NVIDIA A100" && c.disk >= 110)
+        );
+        data["siblings"][0]["size"] = json!(50_000_000_000u64);
+        assert!(from_hub("demo/test", None, &data).is_err());
+    }
+}

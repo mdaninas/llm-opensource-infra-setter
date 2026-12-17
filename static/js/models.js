@@ -1,4 +1,4 @@
-import { api, request, el, field, opt, idPath, num, icon, button, dialog } from './ui.js';
+import { api, request, el, field, opt, idPath, icon, button, dialog } from './ui.js';
 
 const catalog = new Map();
 export function clearCatalog() {
@@ -267,17 +267,5 @@ export function formatted(message) {
     node.append(md);
   } else if (answer) node.append(el('div', { class: 'plain-text' }, answer));
   if (message.error) node.append(el('p', { class: 'inline-error' }, message.error));
-  if (message.metrics) {
-    const m = message.metrics;
-    const data = [
-      m.ttft_ms != null && 'TTFT ' + num(m.ttft_ms / 1000, 2) + ' s',
-      m.latency_ms != null && num(m.latency_ms / 1000, 2) + ' s total',
-      m.completion_tokens != null &&
-        (m.usage_estimated ? '≈ ' : '') + num(m.completion_tokens, 0) + ' token keluaran',
-      m.tokens_per_sec != null && num(m.tokens_per_sec) + ' tok/s'
-    ].filter(Boolean);
-    if (data.length)
-      node.append(el('div', { class: 'message-metrics' }, icon('metrics', 14), data.join(' · ')));
-  }
   return node;
 }

@@ -1,24 +1,30 @@
 import { api, el, group, button, field, opt, dialog, idPath, store, notify, httpLink } from '../ui.js';
 import { clearCatalog } from '../models.js';
-import { estimate } from '../infra.js';
 
 const route = '/cloud/vms';
 const stages = {
-  creating: 'Membuat VM', installing: 'Memasang dependensi', downloading: 'Mengunduh model',
+  creating: 'Membuat VM', drivers: 'Menyiapkan driver GPU', installing: 'Memasang dependensi', downloading: 'Mengunduh model',
   starting: 'Menjalankan inferensi', ready: 'Siap', stopping: 'Mematikan VM', stopped: 'Mati',
   checking: 'Memeriksa koneksi', deleting: 'Menghapus VM', failed: 'Gagal'
 };
-const steps = ['creating', 'installing', 'downloading', 'starting', 'ready'];
+const steps = ['creating', 'drivers', 'installing', 'downloading', 'starting', 'ready'];
 const labels = { start: 'Nyalakan', stop: 'Matikan', delete: 'Hapus VM', retry: 'Coba lagi' };
 
-export function vmPlan(model, region, cpu, disk) {
-  const spec = estimate({ params: model.params, bits: 4, tokens: 2048, parallel: 1,
-    kvKiB: 128, reserve: 15, capacity: cpu * 4 });
-  // Budget assumptions for balanced disk and ephemeral IPv4. No discounts or egress.
-  const diskMonth = disk * (region.id === 'us-central1' ? 0.10 : 0.14);
-  const hourly = region.rate * cpu / 2 + 0.005 + diskMonth / 730;
-  return { ...spec, diskMonth, hourly, minimum: Math.max(30, spec.disk),
-    fits: cpu >= model.min && cpu * 4 >= spec.cpuRam && disk >= Math.max(30, spec.disk) && disk <= 200 };
+const inRegion = (c, region) => c.zones.some(zone => zone.startsWith(region + '-'));
+const choices = (data, mode) => data.options.filter(c =>
+  mode === 'auto' || (mode === 'gpu' ? !!c.gpu : !c.gpu));
+
+export function recommend(data, mode = 'auto', region = '') {
+  const available = choices(data, mode).filter(c => !region || inRegion(c, region));
+  const wantGpu = mode === 'gpu' || (mode === 'auto' && (data.format === 'Safetensors' || data.weights > 3));
+  // Options are ordered by proximity (Jakarta first) and then by machine size.
+  return available.find(c => Boolean(c.gpu) === wantGpu) || available[0];
+}
+
+export function vmCost(machine, disk) {
+  const diskMonth = disk * (inRegion(machine, 'us-central1') ? 0.10 : 0.14);
+  const hourly = machine.rate + 0.005 + diskMonth / 730;
+  return { diskMonth, hourly };
 }
 
 export function computeModels(ctx, inventoryChanged = () => {}) {
@@ -36,9 +42,9 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
   const isBusy = r => !['ready', 'failed', 'stopped'].includes(r.status);
   function render(data) {
     catalog = data;
-    create.disabled = !data.project;
-    info.textContent = data.project ? data.project + ' · ' + data.account + ' · CPU melalui IAP'
-      : 'Untuk membuat VM, buka dashboard dengan login di Cloud Shell pada project tujuan.';
+    create.disabled = false;
+    info.textContent = data.project ? data.project + ' · ' + data.account + ' · CPU dan GPU melalui IAP'
+      : 'Coba rekomendasi CPU dan GPU. Pembuatan VM hanya tersedia di Cloud Shell.';
     const next = data.deployments.map(r => r.id + '/' + r.status).join(',');
     if (signature !== undefined && next !== signature) {
       clearCatalog();
@@ -73,8 +79,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     }
     if (row.status !== 'deleting') {
       if (row.status === 'ready') actions.append(
-        button('Pakai di Chat', 'chat', () => use('chat'), 'small primary'),
-        button('Pakai di Arena', 'arena', () => use('arena'), 'small'));
+        button('Pakai di Chat', 'chat', () => use('chat'), 'small primary'));
       if (row.status === 'failed') actions.append(control('retry'));
       if (row.status === 'stopped') actions.append(control('start'));
       else if (row.provisioned && row.status !== 'stopping') actions.append(control('stop'));
@@ -86,7 +91,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         el('span', { class: 'pill' + (row.status === 'ready' ? ' live' : '') }, stages[row.status] || row.status)),
       el('p', { class: 'cloud-where' }, row.project, ' · ', row.zone, ' · ', row.machine, ' · ', row.disk + ' GB'),
       el('p', {}, row.model),
-      step >= 0 && step < 4 ? el('progress', { max: 5, value: step + 1, 'aria-label': stages[row.status] }) : null,
+      step >= 0 && step < steps.length - 1 ? el('progress', { max: steps.length, value: step + 1, 'aria-label': stages[row.status] }) : null,
       row.message ? el('p', { class: row.status === 'failed' ? 'inline-error' : 'muted' }, row.message) : null,
       row.status === 'failed' && row.provisioned ? el('p', { class: 'muted' },
         'VM mungkin masih dikenai biaya. Matikan lalu nyalakan kembali untuk mengulang instalasi, atau hapus jika selesai.') : null,
@@ -118,54 +123,131 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     };
   }
   function open() {
-    const { project, account, models, regions, cpus } = catalog;
+    const { project, account, models, regions } = catalog;
     const name = el('input', { required: true, maxlength: 63, value: 'llm-' + Date.now().toString(36),
       pattern: '[a-z]([a-z0-9\\-]{0,61}[a-z0-9])?', autocapitalize: 'none', spellcheck: 'false' });
-    const model = el('select', {}, models.map(m => opt(m.id, m.id)));
-    const region = el('select', {}, regions.map(r => opt(r.id, r.name + ' · ' + r.id)));
-    const zone = el('select', {}, ...['a','b','c'].map(z => opt(z, z)));
-    const machine = el('select', {}, cpus.map(n => opt(String(n), 'e2-standard-' + n + ' · ' + n + ' vCPU · ' + n * 4 + ' GiB')));
-    const disk = el('input', { type: 'number', value: 30, min: 30, max: 200, required: true });
-    const plan = el('div', { class: 'cloud-spec', 'aria-live': 'polite' });
+    const link = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none',
+      placeholder: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct', maxlength: 370 });
+    const preset = el('select', {}, models.map(m => opt(m.id, m.id.split('/')[1].replace('-Instruct-GGUF', ' · GGUF'))),
+      opt('', 'Link sendiri'));
+    const mode = el('select', {}, opt('auto', 'Otomatis'), opt('gpu', 'GPU NVIDIA'), opt('cpu', 'CPU hemat'));
+    const region = el('select'), zone = el('select'), machine = el('select');
+    const disk = el('input', { type: 'number', max: 200, required: true });
+    const plan = el('div', { class: 'vm-estimate', 'aria-live': 'polite' });
     const consent = el('input', { type: 'checkbox', required: true });
     const submit = el('button', { class: 'btn primary', type: 'submit', disabled: true }, 'Buat VM dan deploy');
-    const form = el('form', { class: 'stack' },
-      el('p', { class: 'muted' }, project, ' · ', account),
-      field('Model Hugging Face · Q4_K_M', model),
-      el('div', { class: 'form-grid' }, field('Nama VM', name), field('Disk boot (GB)', disk)),
-      el('div', { class: 'form-grid' }, field('Region', region), field('Zona', zone)),
-      field('Mesin CPU', machine), plan,
-      el('label', { class: 'check cloud-consent' }, consent,
-        el('span', {}, 'Saya menyetujui biaya VM dan disk, aktivasi API Compute Engine dan IAP, serta aturan firewall khusus IAP di jaringan default. VM terus ditagih sampai dimatikan atau dihapus.')),
-      group(submit));
+    const advanced = el('details', { class: 'vm-advanced' }, el('summary', {}, 'Sesuaikan mesin, zona, dan disk'),
+      field('Mesin', machine), el('div', { class: 'form-grid' }, field('Zona', zone), field('Disk boot (GB)', disk)));
+    const form = el('form', { class: 'stack vm-form' },
+      el('p', { class: 'muted' }, project ? project + ' · ' + account : 'Pratinjau biaya. Deploy tersedia saat dashboard berjalan di Cloud Shell.'),
+      field('Link atau ID model Hugging Face', link, 'Tempel link model publik atau file GGUF. Rekomendasi muncul otomatis.'),
+      el('div', { class: 'form-grid' }, field('Pilihan cepat', preset), field('Akselerasi', mode)),
+      el('div', { class: 'form-grid' }, field('Nama VM', name), field('Region', region)),
+      plan, advanced,
+      project ? el('label', { class: 'check cloud-consent' }, consent,
+        el('span', {}, 'Saya menyetujui biaya VM dan disk, aktivasi Compute Engine dan IAP serta firewall khusus IAP di jaringan default. Menutup dashboard tidak mematikan VM.')) : null,
+      project ? group(submit) : null);
     const modal = dialog('Buat VM Compute Engine', form);
-    let saving = false;
-    function update() {
-      const m = models[model.selectedIndex], r = regions[region.selectedIndex];
-      const spec = vmPlan(m, r, Number(machine.value), disk.valueAsNumber || 0);
-      submit.disabled = saving || !consent.checked || !spec.fits;
-      plan.replaceChildren(
-        el('strong', {}, 'Estimasi minimum · ' + m.min + ' vCPU · ' + spec.cpuRam + ' GiB RAM · ' + spec.minimum + ' GB disk'),
-        el('p', {}, 'CPU tanpa GPU · VRAM jika memakai GPU ≈ ' + spec.required.toFixed(1) + ' GiB · 2.048 token · 1 sesi'),
-        el('p', {}, httpLink('https://huggingface.co/' + m.id, 'Lihat model dan lisensi')),
-        el('hr'),
-        el('strong', {}, '≈ US$' + spec.hourly.toFixed(3) + '/jam · US$' + (spec.hourly * 730).toFixed(2) + '/bulan'),
-        el('p', {}, 'Asumsi 730 jam, IPv4 sementara dan disk termasuk. Saat mati, disk ≈ US$' + spec.diskMonth.toFixed(2) + '/bulan. Tarif indikatif, di luar transfer data dan pajak.'),
-        !spec.fits ? el('p', { class: 'inline-error' }, 'Pilih mesin atau disk sesuai estimasi minimum.') : null);
+    modal.classList.add('vm-dialog');
+    let saving = false, data, current, source, pending, request;
+    function cancel() {
+      clearTimeout(pending);
+      request?.abort();
     }
-    form.oninput = event => {
-      if (event.target !== consent) consent.checked = false;
-      if (event.target === model && Number(machine.value) < models[model.selectedIndex].min)
-        machine.value = String(models[model.selectedIndex].min);
-      update();
-    };
-    update();
+    modal.addEventListener('close', cancel, { once: true });
+    signal.addEventListener('abort', () => modal.close(), { once: true });
+    function reset() {
+      consent.checked = false;
+      submit.disabled = true;
+    }
+    function display() {
+      if (!data || !current) return;
+      const size = disk.valueAsNumber;
+      const valid = disk.checkValidity();
+      const cost = vmCost(current, valid ? size : current.disk);
+      submit.disabled = !project || saving || !consent.checked || !valid;
+      const gpu = current.gpu ? current.gpu + ' · ' + current.vram + ' GiB VRAM' : 'CPU';
+      const runtime = data.format === 'GGUF' ? 'Ollama' : 'vLLM';
+      plan.replaceChildren(
+        el('div', { class: 'section-head' }, el('strong', {}, (current === recommend(data, mode.value, region.value) ? 'Rekomendasi' : 'Pilihan Anda') + ' · ' + gpu),
+          el('span', { class: 'pill' }, runtime)),
+        el('p', {}, current.machine + ' · ' + current.cpu + ' vCPU · ' + current.ram + ' GiB RAM · ' + (valid ? size : current.disk) + ' GB disk'),
+        el('p', {}, zone.value, ' · ', httpLink('https://huggingface.co/' + data.repo, data.repo)),
+        el('p', {}, data.format + ' · Bobot ≈ ' + data.weights.toFixed(2) + ' GiB · Kebutuhan ≈ ' +
+          (current.gpu ? data.vram + ' GiB VRAM' : data.ram + ' GiB RAM') + ' · 2.048 token'),
+        ...(data.format === 'GGUF' ? [el('p', {}, data.file)] : []),
+        el('div', { class: 'vm-prices' }, [['Jam', cost.hourly, 3], ['24 jam', cost.hourly * 24, 2], ['730 jam', cost.hourly * 730, 2]]
+          .map(([unit, value, digits]) => el('div', {}, el('small', {}, unit), el('strong', {}, 'US$' + value.toFixed(digits))))),
+        el('small', {}, 'Perkiraan termasuk mesin, IPv4 dan disk. Disk saat mati ≈ US$' + cost.diskMonth.toFixed(2) +
+          '/bulan. Belum termasuk transfer data dan pajak.' + (current.gpu ? ' Perlu kuota dan kapasitas GPU di zona ini.' : '')),
+        ...(valid ? [] : [el('p', { class: 'inline-error' }, 'Pilih disk ' + current.disk + '–200 GB.')]));
+    }
+    function chooseMachine() {
+      reset();
+      current = data.options.find(c => c.machine === machine.value && inRegion(c, region.value));
+      zone.replaceChildren(...current.zones.map(z => opt(z, z)));
+      disk.min = disk.value = current.disk;
+      display();
+    }
+    function chooseRegion() {
+      const pick = recommend(data, mode.value, region.value);
+      machine.replaceChildren(...choices(data, mode.value).filter(c => inRegion(c, region.value)).map(c =>
+        opt(c.machine, c.machine + ' · ' + (c.gpu || 'CPU') + ' · ' + c.ram + ' GiB RAM', c === pick)));
+      chooseMachine();
+    }
+    function recommendRegion() {
+      reset();
+      if (!data) return;
+      const available = regions.filter(r => choices(data, mode.value).some(c => inRegion(c, r.id)));
+      const preferred = recommend(data, mode.value);
+      const selected = available.find(r => inRegion(preferred, r.id));
+      region.replaceChildren(...available.map(r => opt(r.id, r.name + ' · ' + r.id, r === selected)));
+      chooseRegion();
+    }
+    function lookup(delay) {
+      cancel();
+      reset();
+      data = current = null;
+      advanced.hidden = true;
+      region.replaceChildren();
+      region.disabled = mode.disabled = true;
+      source = link.value.trim().replace(/\.gguf\?download=true$/, '.gguf') || preset.value;
+      plan.textContent = source ? 'Menghitung kebutuhan model…' : 'Tempel link model atau pilih model dari daftar.';
+      if (!source) return;
+      pending = setTimeout(async () => {
+        const controller = request = new AbortController();
+        try {
+          const response = await api('/cloud/vm-plan', { method: 'POST', body: { model: source }, signal: controller.signal });
+          if (controller.signal.aborted) return;
+          data = response;
+          for (const item of mode.options) item.disabled = !choices(data, item.value).length;
+          if (mode.selectedOptions[0]?.disabled) mode.value = 'auto';
+          region.disabled = mode.disabled = advanced.hidden = false;
+          recommendRegion();
+        } catch (err) {
+          if (!controller.signal.aborted) plan.replaceChildren(el('p', { class: 'inline-error' }, err.message),
+            button('Coba lagi', 'refresh', () => lookup(0), 'small'));
+        }
+      }, delay);
+    }
+    link.oninput = () => { preset.value = ''; lookup(450); };
+    link.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); lookup(0); } };
+    preset.onchange = () => { link.value = ''; lookup(0); if (!preset.value) link.focus(); };
+    mode.onchange = recommendRegion;
+    region.onchange = chooseRegion;
+    machine.onchange = chooseMachine;
+    disk.oninput = zone.onchange = name.oninput = () => { reset(); display(); };
+    consent.onchange = display;
+    lookup(0);
     form.onsubmit = async event => {
       event.preventDefault();
-      if (submit.disabled || !form.reportValidity() || saving) return;
-      const body = { project, name: name.value, model: model.value, zone: region.value + '-' + zone.value,
-        cpu: Number(machine.value), disk: disk.valueAsNumber, confirm: consent.checked };
-      saving = submit.disabled = true;
+      if (!project || !current || submit.disabled || !form.reportValidity() || saving) return;
+      const body = { project, name: name.value, model: source, revision: data.revision, zone: zone.value,
+        cpu: current.cpu, machine: current.machine, disk: disk.valueAsNumber, confirm: consent.checked };
+      saving = true;
+      const controls = [...form.elements].filter(c => !c.disabled);
+      controls.forEach(c => { c.disabled = true; });
+      submit.textContent = 'Memeriksa dan membuat VM…';
       try {
         const row = await api(route, { method: 'POST', body, signal });
         modal.close();
@@ -173,7 +255,12 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         rows.scrollIntoView({ block: 'nearest' });
         await refresh();
       } catch (err) { if (!signal.aborted) notify(err.message, true); }
-      finally { saving = false; update(); }
+      finally {
+        saving = false;
+        controls.forEach(c => { c.disabled = false; });
+        submit.textContent = 'Buat VM dan deploy';
+        reset();
+      }
     };
   }
   refresh();

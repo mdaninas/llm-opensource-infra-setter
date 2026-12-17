@@ -81,6 +81,7 @@ pub fn router() -> Router<Shared> {
         .route("/api/system", get(snapshot))
         .route("/api/cloud/models", get(crate::cloud_run::list).post(crate::cloud_run::create))
         .route("/api/cloud/vms", get(crate::compute::list).post(crate::compute::create))
+        .route("/api/cloud/vm-plan", post(crate::vm_plan::plan))
         .route("/api/cloud/vms/{id}/{action}", post(crate::compute::action))
         .route("/api/cloud/oauth/configure", post(crate::cloud_oauth::configure))
         .route("/api/cloud/oauth/start", post(crate::cloud_oauth::start))

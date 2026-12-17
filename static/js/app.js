@@ -12,9 +12,7 @@ import {
   idPath
 } from './ui.js';
 import { chatPage, clearChatDrafts, discardChatDraft } from './pages/chat.js';
-import { arenaPage } from './pages/arena.js';
-import { batchPage } from './pages/batch.js';
-import { providerPage, metricsPage, serverPage } from './pages/admin.js';
+import { providerPage, serverPage } from './pages/admin.js';
 import { specsPage } from './pages/specs.js';
 import { instancesPage } from './pages/instances.js';
 
@@ -22,9 +20,6 @@ const root = document.querySelector('#app');
 const nav = [
   ['instances', 'Daftar VM', 'monitor'],
   ['chat', 'Chat', 'chat'],
-  ['arena', 'Arena', 'arena'],
-  ['batch', 'Uji batch', 'batch'],
-  ['metrics', 'Metrik', 'metrics'],
   ['providers', 'Provider', 'provider'],
   ['specs', 'Cek spek minimum', 'gpu'],
   ['server', 'Server & VM', 'server'],
@@ -295,9 +290,6 @@ async function renderPage() {
       await {
         instances: instancesPage,
         chat: chatPage,
-        arena: arenaPage,
-        batch: batchPage,
-        metrics: metricsPage,
         providers: providerPage,
         specs: specsPage,
         server: serverPage

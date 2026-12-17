@@ -226,6 +226,31 @@
   height: 7px;
   accent-color: var(--accent);
 }
+.vm-dialog { width: min(640px, calc(100vw - 24px)); }
+.vm-form { gap: 12px; }
+.vm-form > p { margin: 0; font-size: 13px; }
+.vm-estimate {
+  border: 1px solid var(--line);
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 14px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.vm-estimate p { margin: 6px 0; font-size: 13px; }
+.vm-estimate small { display: block; color: var(--muted); line-height: 1.4; }
+.vm-prices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(98px, 1fr));
+  gap: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin: 12px 0 8px;
+  font-variant-numeric: tabular-nums;
+}
+.vm-prices strong { font-size: 16px; }
+.vm-advanced summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.vm-advanced > :not(summary) { margin-top: 10px; }
 .cloud-spec p {
   margin: 5px 0 0;
 }

@@ -1,6 +1,6 @@
 # LLM Test Dashboard
 
-Send one prompt to several language models, compare answers side by side, and track latency and token usage. The dashboard saves conversations and batch test results in SQLite.
+Deploy a language model on Google Cloud, connect a provider, and chat from your browser. The dashboard saves conversations in SQLite.
 
 Run the dashboard directly in Google Cloud Shell for interactive use or on a CPU-only VM for longer sessions. Connect it to a hosted provider such as Hugging Face or a private Cloud Run service for inference.
 
@@ -81,18 +81,20 @@ Allow for runtime overhead (default 15%, at least 1 GiB), 2 GiB extra for the OS
 
 Start the [Cloud Shell dashboard](#google-cloud-quickstart) in standard mode. A running dashboard needs a one-time restart with `python3 ~/cloudshell.py --update` to install a new release. The VM workflow uses the Cloud Shell account and project shown in **Daftar VM**, even when another account is connected for Cloud Run. Anyone who can sign in to this dashboard can create billable VMs and manage these deployments.
 
-1. In **Daftar VM** or **Server & VM**, select **Buat VM & deploy model**. Check the project and account. Pick a public Hugging Face GGUF from the catalog. Start with Qwen2.5 0.5B for a small CPU test.
-2. Choose a name, region, zone, E2 machine and balanced boot disk. Review the sizing assumptions, estimated price, and consent checkbox. Click **Buat VM dan deploy** once. The dashboard queues the job in SQLite and requests activation of Compute Engine and IAP APIs.
-3. Keep the dashboard running. The deployment card shows creation, package installation, download, inference startup and **Siap**. The browser checks every three seconds while work is pending. Some stages may complete between checks. The inventory table updates separately.
-4. Choose **Pakai di Chat** or **Pakai di Arena**. The dashboard adds the provider after verifying the model through the IAP tunnel. Restarting the dashboard with the same account, project and database resumes monitoring.
+1. Open **Daftar VM → Buat VM & deploy model**. Paste a public Hugging Face URL, an `owner/repository` ID or a direct GGUF file link on the main branch. You can also select a quick preset. The estimator is available on localhost without a cloud account.
+2. **Otomatis** prefers CPUs for GGUF weights up to 3 GiB and GPUs for larger models when a compatible machine is available. Pick **GPU NVIDIA** to require a GPU. Check the region, zone, disk, hourly and monthly estimate. Open **Sesuaikan mesin, zona, dan disk** for overrides. The selected region can change when the model changes.
+3. In Cloud Shell, check the project and account, confirm the cost and click **Buat VM dan deploy**. The server checks the model and spec again before queuing creation and enabling the Compute Engine and IAP APIs. The card shows installation, download and server readiness. Status refreshes every three seconds during deployment.
+4. Choose **Pakai di Chat** after the dashboard verifies the model through IAP. Restart the dashboard with the same account, project and database to resume monitoring.
 5. **Matikan** stops compute charges after shutdown. Disk charges continue. **Nyalakan** restarts the VM using cached weights. **Hapus VM** requires typing the name and deletes the VM, boot disk, dedicated firewall rule and provider. It leaves the project APIs enabled.
 
 > [!IMPORTANT]
 > Closing Cloud Shell, signing out, or seeing **Gagal** does not stop a running VM. Check the inventory and delete unwanted resources. Keep the dashboard database until cleanup is complete. If installation fails, check outbound internet access and disk space, then stop and start to rerun the startup script. **Coba lagi** retries creation or checks an existing VM without resetting its disk.
 
-**Requirements.** Use a billing-enabled project with the default VPC and regional subnet, E2 quota, ephemeral external IPv4 for downloads, and permission to use guest attributes. The account needs permission to enable services, create and manage instances and disks, use the subnet and external IP, manage the dedicated firewall rule, read [guest attributes](https://docs.cloud.google.com/compute/docs/metadata/manage-guest-attributes), and open [IAP TCP tunnels](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding) to port 11435. The dashboard does not grant IAM roles. The VM runs Debian 12 without an attached service account. Ollama listens on loopback. Nginx accepts model listing and chat through IAP from `35.235.240.0/20` with a per-VM credential. Protect the database and access to VM metadata, which contains the startup script and credential.
+**Requirements.** Use a billing-enabled project with the default VPC and regional subnet, E2 quota, ephemeral external IPv4 for downloads, and permission to use guest attributes. The account needs permission to enable services, create and manage instances and disks, use the subnet and external IP, manage the dedicated firewall rule, read [guest attributes](https://docs.cloud.google.com/compute/docs/metadata/manage-guest-attributes), and open [IAP TCP tunnels](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding) to port 11435. The dashboard does not grant IAM roles. CPU VMs run Debian 12. GPU VMs use Ubuntu 24.04, NVIDIA drivers and the NVIDIA Container Toolkit. Neither has an attached service account. Model servers listen on loopback. Nginx accepts model listing and chat through IAP from `35.235.240.0/20` with a per-VM credential. Protect the database and access to VM metadata, which contains the startup script and credential.
 
-**Cost estimates.** The static budget uses [Linux E2 regional rates](https://instances.usage.ai/gcp/compute/e2-standard-2) scaled by vCPUs. It assumes 730 hours per month, $0.005/hour for IPv4 and $0.10/GB-month for balanced disk in Iowa or $0.14 in Jakarta and Singapore. Actual [compute](https://cloud.google.com/compute/vm-instance-pricing), [disk](https://cloud.google.com/compute/disks-image-pricing) and [network](https://cloud.google.com/vpc/network-pricing) charges can differ. The reference excludes discounts, taxes and data transfer. The GPU estimate is informational. The deployed machines use CPUs only.
+**Model support.** [Ollama](https://huggingface.co/docs/hub/ollama) loads a single GGUF file, preferring Q4_K_M. For example, try [Qwen2.5 0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF). Standard text-generation Safetensors repositories such as [Qwen2.5 1.5B](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) use [vLLM](https://docs.vllm.ai/en/stable/deployment/docker/) on L4 or A100, with a pinned model revision and no custom Python code. Private, gated and split GGUF models are unsupported. A size match cannot guarantee runtime compatibility, a matching chat template, quota or [zonal capacity](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones). The estimate assumes one session and 2,048 tokens. Check the model license before use.
+
+**Cost estimates.** Static USD rates cover [E2](https://instances.usage.ai/gcp/compute/e2-standard-2), [N1](https://instances.usage.ai/gcp/compute/n1-standard-4) plus a $0.35/hour [T4 allowance](https://cloud.google.com/compute/gpus-pricing), [G2 with L4](https://instances.usage.ai/gcp/compute/g2-standard-4) and [A2 with A100](https://instances.usage.ai/gcp/compute/a2-highgpu-1g). The estimate assumes 730 hours per month, $0.005/hour for IPv4 and $0.10/GB-month for balanced disk in Iowa or $0.14 in Jakarta and Singapore. Actual compute, disk and network charges can differ. Estimates exclude taxes, discounts and data transfer.
 
 ## Host on Compute Engine
 
@@ -300,16 +302,13 @@ To choose specific accounts, set `CLOUD_RUN_SERVICE_ACCOUNT` for the model and `
 
 The dashboard saves deployment status in SQLite and resumes monitoring after a restart. **Disconnecting Google leaves deployed services running.** To remove a service, click **Hapus** (Delete), enter its exact name, and confirm with **Hapus deployment** (Delete deployment).
 
-## Compare and evaluate models
+## Dashboard pages
 
 | Page | What you can do |
 | --- | --- |
 | **Daftar VM** | Inspect existing Compute Engine instances and their power states. |
 | **Cek spek minimum** | Estimate memory and disk requirements before deployment. |
-| **Chat** | Stream a response and review saved messages, settings, and metrics. Choose a vision-capable model before attaching an image. |
-| **Arena** | Send one prompt to several models and pick the best answer. |
-| **Uji batch** (Batch tests) | Run a test suite, review automatic checks, score answers, and export a CSV. |
-| **Metrik** (Metrics) | Compare time to first token, latency, throughput, and token counts. Estimated usage is marked when a provider omits it. |
+| **Chat** | Stream a response and review saved messages and settings. Choose a vision-capable model before attaching an image. |
 | **Server & VM** | Monitor resource usage, manage deployments, and configure optional VM power controls. |
 
 ## Update and back up
