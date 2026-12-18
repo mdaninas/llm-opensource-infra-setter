@@ -1,5 +1,6 @@
 import { api, el, group, button, field, opt, dialog, idPath, notify, httpLink } from '../ui.js';
 import { clearCatalog } from '../models.js';
+import { gpuQuotaDialog, quotaWarning } from './gpu-quota.js';
 
 const route = '/cloud/vms';
 const stages = {
@@ -268,8 +269,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
           el('strong', {}, 'Kuota ' + current.gpu + ' · ' + remaining + ' tersedia'),
           el('small', {}, region.value + ' · ' + line(regional)),
           el('small', {}, 'Semua region · ' + line(global))));
-        if (remaining < 1) error(global.remaining < 1 ? 'Kuota global habis. Deploy memerlukan 1 GPU.' :
-          'Perlu 1 GPU. Pilih region atau jenis GPU lain, lalu periksa kembali.');
+        if (remaining < 1) error(quotaWarning(check.quota));
         else result.append(el('small', {}, 'Kuota cukup untuk 1 GPU. Kapasitas zona dapat berubah.'));
       }
       const actions = group(button('Periksa lagi', 'refresh', () => checkCloud(), 'small'));
@@ -279,6 +279,14 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
           button('Ya, aktifkan API', 'check', () => checkCloud(true), 'small primary'),
           button('Batal', null, display, 'small'));
       }, 'small'));
+      if (current.gpu) {
+        const needed = check.quota?.remaining < 1;
+        actions.append(button(needed ? 'Ajukan kenaikan kuota' : 'Status pengajuan', needed ? 'plus' : 'clock',
+          () => gpuQuotaDialog({
+            project, account, machine: current.machine, zone: zone.value, region: region.value, gpu: current.gpu,
+            signal: checking.signal, recheck: () => checkCloud()
+          }), needed ? 'small primary' : 'small'));
+      }
       result.append(actions);
       return result;
     }

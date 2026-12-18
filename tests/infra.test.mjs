@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { insertSpeech, wav } from '../static/js/speech.js';
 import { recommend, vmCost, readyToDeploy } from '../static/js/pages/compute.js';
+import { quotaWarning, requestTarget, syncRequest } from '../static/js/pages/gpu-quota.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
 const base = { ...example, bits: 16, tokens: 8192, parallel: 1, capacity: 24, reserve: 15 };
@@ -55,6 +56,39 @@ test('cloud prices replace every local rate and GPU checks fail closed', () => {
   assert.equal(readyToDeploy(machine, { rates, quota: { remaining: 1 } }, {allowed:true}), true);
   assert.equal(readyToDeploy({ gpu: '' }, { rates }, {allowed:false}), false);
   assert.equal(readyToDeploy({ gpu: '' }, { rates }), true);
+});
+test('GPU warnings identify zero limits, existing usage, and both scopes', () => {
+  const zero = { limit: 0, usage: 0, remaining: 0 };
+  const full = { limit: 2, usage: 2, remaining: 0 };
+  const free = { limit: 2, usage: 1, remaining: 1 };
+  assert.match(quotaWarning({ global: zero, regional: zero }), /global dan regional masih nol/);
+  assert.match(quotaWarning({ global: free, regional: full }), /regional belum cukup/);
+  assert.match(quotaWarning({ global: zero, regional: free }), /global masih nol/);
+  assert.equal(quotaWarning({ global: free, regional: free }), '');
+});
+test('request targets are absolute, bounded, and suppressed during review or quota propagation', () => {
+  const empty = { limit: 0, usage: 0, remaining: 0, request: null, blocked: null };
+  assert.equal(requestTarget(empty), 1);
+  assert.equal(requestTarget({ ...empty, limit: 3, usage: 3 }), 4);
+  assert.equal(requestTarget({ ...empty, limit: 2147483647 }), null);
+  assert.equal(requestTarget({ ...empty, blocked: 'Akses belum tersedia.' }), null);
+  for (const status of ['partial', 'denied', 'closed']) {
+    assert.equal(requestTarget({ ...empty, request: { status, granted: 0 } }), 1);
+  }
+  for (const request of [{ status: 'pending', requested: 1 }, { status: 'approved', granted: 1 },
+    { status: 'approved', granted: -1 }]) {
+    assert.equal(requestTarget({ ...empty, request }), null);
+    assert.equal(readyToDeploy({ gpu: 'NVIDIA L4' }, { rates: {}, quota: { ...empty, request } }), false);
+  }
+});
+test('GPU status refresh preserves a new submission until the list catches up', () => {
+  const pending = { status: 'pending', updated_at: '2026-04-20T15:30:00Z' };
+  const old = { status: 'denied', updated_at: '2026-04-19T07:20:00Z' };
+  const approved = { status: 'approved', updated_at: '2026-04-21T07:20:00Z' };
+  assert.equal(syncRequest(null, pending), pending);
+  assert.equal(syncRequest(old, pending), pending);
+  assert.equal(syncRequest(approved, pending), approved);
+  assert.equal(syncRequest(approved), approved);
 });
 test('accepts model IDs and page links, rejects other destinations', () => {
   assert.equal(modelId('https://huggingface.co/' + example.id + '/'), example.id);

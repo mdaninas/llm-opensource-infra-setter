@@ -158,12 +158,25 @@ def check_api(api, mock, legacy, password):
     assert invalid_hub["token"] not in str(call("/api/cloud/hf-hub", "POST", invalid_hub, status=400, headers=proxied))
     call("/api/cloud/hf-hub", "POST", invalid_hub, status=403, headers={"Origin": "https://other.example"})
     call("/api/cloud/hf-hub", "DELETE", status=403, headers={"Origin": "https://other.example"})
-    call("/api/cloud/vm-check", "POST", {"project": "smoke-test", "zone": "us-central1-a",
-         "machine": "g2-standard-4"}, status=400, headers=proxied)
+    gpu = {"project": "smoke-test", "zone": "us-central1-a", "machine": "g2-standard-4"}
+    call("/api/cloud/vm-check", "POST", gpu, status=400, headers=proxied)
+    quota = "/api/cloud/gpu-quota/"
+    call(quota + "status", "POST", gpu, status=400, headers=proxied)
+    call(quota + "status", "POST", gpu, status=403, headers={**proxied, "Sec-Fetch-Site": "cross-site"})
+    increase = {**gpu, "scope": "regional", "target": 1, "email": "test@example.com",
+                "reason": "Test inference", "confirm": True}
+    offline = call(quota + "request", "POST", increase, status=400, headers=proxied)
+    assert "Cloud Shell" in offline["error"]
+    for invalid in ({"scope": "other"}, {"target": 0}, {"target": 2**31}, {"email": "invalid"},
+                    {"reason": "  "}, {"reason": "x" * 1001}, {"machine": "e2-standard-4"}, {"zone": "invalid"}):
+        result = call(quota + "request", "POST", {**increase, **invalid}, status=400, headers=proxied)
+        assert result["error"] != offline["error"], invalid
     vm_request = {"project": "smoke-test", "name": "llm-test", "zone": "asia-southeast2-a",
                   "model": vm_catalog["models"][0]["id"], "cpu": 2, "disk": 30, "confirm": False}
     call("/api/providers", "POST", {"id": "gcp-vm-reserved", "name": "Invalid"}, status=400)
     for path, body in [("/api/cloud/models", deployment), ("/api/cloud/projects/smoke-test/enable", {"confirm": False}),
+                       (quota + "enable", {"project": gpu["project"], "confirm": False}),
+                       (quota + "request", {**increase, "scope": "global", "confirm": False}),
                        ("/api/cloud/vm-check/enable", vm_request), ("/api/cloud/vms", vm_request)]:
         response = call(path, "POST", body, status=400, headers=proxied)
         assert "Konfirmasikan" in response["error"]
@@ -324,6 +337,7 @@ def main():
         legacy = launch(stack, folder, args.mock.resolve(), "MOCK_BIND", "/v1/models", MOCK_REJECT_STREAM_OPTIONS="1")
         password = secrets.token_urlsafe(24)
         api = launch(stack, folder, args.dashboard.resolve(), "BIND", "/api/health", APP_PASSWORD=password,
+                     CLOUD_SHELL="false", LLM_CLOUDSHELL_PROJECT="",
                      DATA_DIR=str(folder / "db"), SECRET_KEY=secrets.token_hex(32), COOKIE_SECURE="0", TRUST_PROXY="0",
                      GOOGLE_OAUTH_CLIENT_ID="", GOOGLE_OAUTH_CLIENT_SECRET="", GOOGLE_OAUTH_REDIRECT_URI="",
                      HF_TOKEN="", OPENAI_API_KEY="", OLLAMA_BASE_URL="", VLLM_BASE_URL="", GCP_FAKE="1", GCP_ENABLE_POWER="1")

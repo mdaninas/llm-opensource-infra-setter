@@ -235,12 +235,9 @@ pub async fn enable_checks(State(st): State<Shared>, Json(input): Json<EnableChe
             "Konfirmasikan aktivasi Cloud Billing API dan Compute Engine API.",
         ));
     }
-    let (project, account) = identity(&st).await?;
-    if input.project != project {
-        return Err(host_error());
-    }
-    run(
-        &json!({"project":project, "account":account}),
+    enable_services(
+        &st,
+        &input.project,
         &[
             "services",
             "enable",
@@ -248,7 +245,27 @@ pub async fn enable_checks(State(st): State<Shared>, Json(input): Json<EnableChe
             "compute.googleapis.com",
         ],
     )
-    .await?;
+    .await
+}
+
+pub async fn enable_quota_api(State(st): State<Shared>, Json(input): Json<EnableChecks>) -> Reply {
+    if !input.confirm {
+        return Err(bad("Konfirmasikan aktivasi Cloud Quotas API."));
+    }
+    enable_services(
+        &st,
+        &input.project,
+        &["services", "enable", "cloudquotas.googleapis.com"],
+    )
+    .await
+}
+
+async fn enable_services(st: &Shared, requested: &str, args: &[&str]) -> Reply {
+    let (project, account) = identity(st).await?;
+    if requested != project {
+        return Err(host_error());
+    }
+    run(&json!({"project":project, "account":account}), args).await?;
     Ok(Json(json!({"enabled":true})))
 }
 
