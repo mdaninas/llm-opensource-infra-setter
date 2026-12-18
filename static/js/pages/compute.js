@@ -1,4 +1,4 @@
-import { api, el, group, button, field, opt, dialog, idPath, store, notify, httpLink } from '../ui.js';
+import { api, el, group, button, field, opt, dialog, idPath, notify, httpLink } from '../ui.js';
 import { clearCatalog } from '../models.js';
 
 const route = '/cloud/vms';
@@ -10,6 +10,8 @@ const stages = {
 };
 const steps = ['creating', 'drivers', 'installing', 'authorizing', 'downloading', 'starting', 'ready'];
 const labels = { start: 'Nyalakan', stop: 'Matikan', delete: 'Hapus VM', retry: 'Coba lagi' };
+const tasks = { chat: 'Chat teks', vision: 'Chat multimodal', speech: 'Transkripsi suara',
+  seq2seq: 'Generasi teks', classification: 'Klasifikasi teks', 'image-classification': 'Klasifikasi gambar', embedding: 'Embedding teks' };
 
 const inRegion = (c, region) => c.zones.some(zone => zone.startsWith(region + '-'));
 const choices = (data, mode) => data.options.filter(c =>
@@ -78,14 +80,10 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
   function card(row) {
     const actions = group();
     const control = (action, kind = '') => button(labels[action], null, () => confirm(row, action), 'small ' + kind);
-    function use(page) {
-      clearCatalog();
-      store.set('model', { provider_id: row.provider_id, model: row.model });
-      location.hash = page;
-    }
     if (row.status !== 'deleting') {
-      if (row.status === 'ready') actions.append(
-        button('Pakai di Chat', 'chat', () => use('chat'), 'small primary'));
+      if (row.status === 'ready' || (row.status === 'stopped' && row.task !== 'speech')) actions.append(
+        el('a', { class: 'btn small primary', href: '#instances/' + idPath(row.id) + (row.task === 'speech' ? '/transcribe' : '/chat') },
+          row.task === 'speech' ? 'Transkripsi suara' : row.status === 'ready' ? 'Buka Chat' : 'Riwayat chat'));
       if (row.status === 'failed') actions.append(control('retry'));
       if (row.status === 'stopped') actions.append(control('start'));
       else if (row.provisioned && row.status !== 'stopping') actions.append(control('stop'));
@@ -292,14 +290,17 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       consent.disabled = saving || !readyToDeploy(current, check, data.access);
       submit.disabled = !project || consent.disabled || !consent.checked || !valid;
       const gpu = current.gpu ? current.gpu + ' · ' + current.vram + ' GiB VRAM' : 'CPU';
-      const runtime = data.format === 'GGUF' ? 'Ollama' : 'vLLM';
+      const runtime = data.format === 'GGUF' ? 'Ollama' : ['chat','vision','speech'].includes(data.task || 'chat') ? 'vLLM' : 'Transformers';
       plan.replaceChildren(
         el('div', { class: 'section-head' }, el('strong', {}, (current === recommend(data, mode.value, region.value) ? 'Rekomendasi' : 'Pilihan Anda') + ' · ' + gpu),
           el('span', { class: 'pill' }, runtime)),
         el('p', {}, current.machine + ' · ' + current.cpu + ' vCPU · ' + current.ram + ' GiB RAM · ' + (valid ? size : current.disk) + ' GB disk'),
         el('p', {}, zone.value, ' · ', httpLink('https://huggingface.co/' + data.repo, data.repo)),
+        el('p', {}, [tasks[data.task || 'chat'], data.architecture || data.pipeline].filter(Boolean).join(' · ')),
         el('p', {}, data.format + ' · Bobot ≈ ' + data.weights.toFixed(2) + ' GiB · Kebutuhan ≈ ' +
-          (current.gpu ? data.vram + ' GiB VRAM' : data.ram + ' GiB RAM') + ' · 2.048 token'),
+          (current.gpu ? data.vram + ' GiB VRAM' : data.ram + ' GiB RAM') +
+          (data.task === 'speech' ? ' · Dikte melalui mikrofon' : data.task === 'vision' ? ' · 4.096 token' :
+            runtime === 'Transformers' ? ' · Satu masukan per permintaan' : ' · 2.048 token')),
         ...(data.format === 'GGUF' ? [el('p', {}, data.file)] : []),
         renderCheck(cost),
         ...(valid ? [] : [el('p', { class: 'inline-error' }, 'Pilih disk ' + current.disk + '–200 GB.')]));

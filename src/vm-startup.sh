@@ -6,6 +6,7 @@ image='@IMAGE@'
 gpu='@GPU@'
 revision='@REVISION@'
 gated='@GATED@'
+task='@TASK@'
 # Official linux/amd64 vllm/vllm-openai:v0.35.0
 vllm='docker.io/vllm/vllm-openai@sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff'
 stage=installing
@@ -74,7 +75,7 @@ server {
         proxy_http_version 1.1;
         proxy_pass http://127.0.0.1:11436;
     }
-    location ~ ^/v1/(models|chat/completions)$ {
+    location ~ ^/v1/(models|chat/completions|audio/transcriptions)$ {
         if ($http_authorization != "Bearer @KEY@") { return 403; }
         proxy_set_header Authorization "";
         proxy_set_header Host localhost;
@@ -125,10 +126,23 @@ snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2], local_dir="/weights
     allow_patterns=["model*.safetensors", "*.json", "*.model", "*.tiktoken", "*.txt", "*.jinja"],
     ignore_patterns=["*/*"])' "$model" "$revision"
     fi
+    args=(/weights --served-model-name "$model" --host 127.0.0.1 --port 11434
+      --load-format safetensors --max-num-seqs 1 --enforce-eager)
+    extra=()
+    case "$task" in
+      speech) ;; # Whisper sets its own decoder context.
+      vision) args+=(--max-model-len 4096) ;;
+      classification|image-classification|embedding|seq2seq)
+        cat >/var/lib/llmd-transformers.py <<'ADAPTER'
+@TRANSFORMERS@
+ADAPTER
+        extra=(--entrypoint python3 -v /var/lib/llmd-transformers.py:/serve.py:ro)
+        args=(/serve.py "$model" "$task") ;;
+      *) args+=(--max-model-len 2048) ;;
+    esac
     docker run -d --name llmd --restart unless-stopped --network host --shm-size=2g --gpus all \
-      -v "$weights:/weights:ro" -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 "$vllm" \
-      /weights --served-model-name "$model" --host 127.0.0.1 --port 11434 \
-      --load-format safetensors --max-model-len 2048 --max-num-seqs 1 --enforce-eager
+      -v "$weights:/weights:ro" -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 \
+      "${extra[@]}" "$vllm" "${args[@]}"
   else
     docker start llmd
   fi

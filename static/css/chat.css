@@ -38,6 +38,44 @@
   background: color-mix(in srgb, var(--surface) 72%, var(--soft));
 }
 
+.vm-chat-model {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+.vm-chat-model small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.vm-chat-model strong, .chat-composer .file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-composer .file-chip {
+  max-width: 100%;
+  border-radius: 9px;
+  padding: 4px;
+  gap: 8px;
+}
+.chat-preview {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 6px;
+}
+.voice-status {
+  max-height: 5em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: 4px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.chat-compose-actions .chat-mic[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--accent-bg);
+}
 .chat-toolbar .model-picker {
   display: grid;
   grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);

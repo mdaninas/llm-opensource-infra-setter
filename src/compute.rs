@@ -19,8 +19,8 @@ use tokio::{
 };
 
 const BASE: &str = "https://compute.googleapis.com/compute/v1/projects";
-const PUBLIC: &str = "SELECT id,project,name,zone,machine,disk,model,status,message,created_at,
-    uid!='' AS provisioned, CASE WHEN status='ready' THEN 'gcp-vm-'||id END AS provider_id FROM vm_models";
+const PUBLIC: &str = "SELECT id,project,name,zone,machine,disk,model,task,status,message,created_at,
+    uid!='' AS provisioned, CASE WHEN status='ready' AND task!='speech' THEN 'gcp-vm-'||id END AS provider_id FROM vm_models";
 use crate::vm_plan::{self, CPUS, PRESETS as MODELS, REGIONS};
 type Reply = ApiResult<Json<Value>>;
 pub type Tunnels = Mutex<HashMap<String, (Child, u16)>>;
@@ -61,8 +61,22 @@ fn schema(db: &db::Db) -> rusqlite::Result<()> {
             [],
         )?;
     }
-    db.exec("CREATE TRIGGER IF NOT EXISTS vm_provider AFTER UPDATE OF status ON vm_models
-        WHEN NEW.status='ready' BEGIN
+    if db
+        .query_one(
+            "SELECT 1 FROM pragma_table_info('vm_models') WHERE name='task'",
+            [],
+        )?
+        .is_none()
+    {
+        db.exec(
+            "ALTER TABLE vm_models ADD COLUMN task TEXT NOT NULL DEFAULT 'chat'",
+            [],
+        )?;
+    }
+    // Older databases registered every ready VM as a chat provider.
+    db.exec("DROP TRIGGER IF EXISTS vm_provider", [])?;
+    db.exec("CREATE TRIGGER IF NOT EXISTS vm_chat_provider AFTER UPDATE OF status ON vm_models
+        WHEN NEW.status='ready' AND NEW.task!='speech' BEGIN
         INSERT INTO providers(id,name,base_url,models,enabled,builtin,created_at)
         VALUES('gcp-vm-'||NEW.id,'VM · '||NEW.name,'iap://'||NEW.name||'/v1',NEW.model,1,1,NEW.created_at)
         ON CONFLICT(id) DO UPDATE SET enabled=1 WHERE providers.builtin=1; END", [])?;
@@ -174,8 +188,8 @@ fn enqueue(db: &db::Db, input: &Create, account: &str, plan: &vm_plan::Plan) -> 
     let machine = validate(input, plan)?;
     let id = db::new_id();
     let count = db.exec(
-        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at,revision,gated)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
+        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at,revision,gated,task)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
         params![
             id,
             input.project,
@@ -186,7 +200,7 @@ fn enqueue(db: &db::Db, input: &Create, account: &str, plan: &vm_plan::Plan) -> 
             input.disk,
             plan.model,
             hex::encode(rand::random::<[u8; 32]>()),
-            db::now(), plan.revision, plan.access.is_some()
+            db::now(), plan.revision, plan.access.is_some(),plan.task
         ],
     )?;
     if count == 0 {
@@ -246,6 +260,18 @@ pub struct Confirm {
 fn lookup(db: &db::Db, id: &str) -> ApiResult<Value> {
     db.query_one("SELECT * FROM vm_models WHERE id=?", [id])?
         .ok_or_else(|| not_found("VM tidak ditemukan."))
+}
+
+pub async fn chat_target(st: &Shared, id: &str, sending: bool) -> ApiResult<(String, String)> {
+    let row = lookup(&st.db, id)?;
+    authorize(st, &row).await?;
+    if row["task"] == "speech" {
+        return Err(bad("VM ini khusus transkripsi suara."));
+    }
+    if sending && row["status"] != "ready" {
+        return Err(bad("VM belum siap. Periksa status di Daftar VM."));
+    }
+    Ok((format!("gcp-vm-{id}"), s(&row, "model").to_owned()))
 }
 fn queue_action(db: &db::Db, row: &Value, action: &str, input: Confirm) -> ApiResult<()> {
     if !input.confirm || input.name != row["name"] {
@@ -369,6 +395,8 @@ fn gpu(row: &Value) -> bool {
 }
 fn startup(row: &Value) -> String {
     include_str!("vm-startup.sh")
+        .replace("@TASK@", s(row, "task"))
+        .replace("@TRANSFORMERS@", include_str!("vm-transformers.py"))
         .replace("@GATED@", if row["gated"] == 1 { "yes" } else { "no" })
         .replace(
             "@RECEIVER@",
@@ -503,6 +531,59 @@ fn local_request(
         .request(method, format!("http://127.0.0.1:{port}/v1{path}"))
         .bearer_auth(s(row, "secret")))
 }
+fn whisper_body(model: &str, audio: &[u8], boundary: &str) -> ApiResult<Vec<u8>> {
+    if !(46..=4_000_000).contains(&audio.len())
+        || !audio.starts_with(b"RIFF")
+        || &audio[8..16] != b"WAVEfmt "
+        || &audio[36..40] != b"data"
+        || audio[20..28] != [1, 0, 1, 0, 128, 62, 0, 0]
+        || audio[34..36] != [16, 0]
+        || u32::from_le_bytes(audio[40..44].try_into().unwrap()) as usize != audio.len() - 44
+    {
+        return Err(bad("Gunakan rekaman WAV mono 16 kHz hingga dua menit."));
+    }
+    let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
+    body.extend_from_slice(audio);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Ok(body)
+}
+
+pub async fn transcribe(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    audio: axum::body::Bytes,
+) -> Reply {
+    let row = lookup(&st.db, &id)?;
+    authorize(&st, &row).await?;
+    if row["task"] != "speech" || row["status"] != "ready" {
+        return Err(bad("VM transkripsi belum siap."));
+    }
+    let boundary = format!("llmd-{}", db::new_id());
+    let body = whisper_body(s(&row, "model"), &audio, &boundary)?;
+    let port = forward(&st, &row).await?;
+    let response = local_request(port, &row, reqwest::Method::POST, "/audio/transcriptions")?
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| bad("VM transkripsi tidak dapat dihubungi."))?;
+    if !response.status().is_success() {
+        return Err(bad("Model gagal memproses rekaman."));
+    }
+    let result: Value = response
+        .json()
+        .await
+        .map_err(|_| bad("Respons transkripsi tidak valid."))?;
+    let text = result["text"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| bad("Suara belum terdeteksi."))?;
+    Ok(Json(json!({"text":text})))
+}
+
 pub async fn request(
     st: &Shared,
     id: &str,
@@ -933,6 +1014,26 @@ mod tests {
         assert!(public.get("secret").is_none() && public.get("account").is_none());
         let row = lookup(&db, s(&public, "id")).unwrap();
         (db, row)
+    }
+    #[test]
+    fn speech_deployments_accept_pcm_and_do_not_publish_chat_providers() {
+        let (db, mut row) = fixture();
+        db.exec("UPDATE vm_models SET task='speech',status='ready'", [])
+            .unwrap();
+        assert!(
+            db.query_one("SELECT 1 FROM providers WHERE id LIKE 'gcp-vm-%'", [])
+                .unwrap()
+                .is_none()
+        );
+        row = lookup(&db, s(&row, "id")).unwrap();
+        let script = startup(&row);
+        assert!(script.contains("task='speech'") && !script.contains("@TRANSFORMERS@"));
+        let mut audio=b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0".to_vec();
+        let body = whisper_body("openai/whisper-small", &audio, "test").unwrap();
+        assert!(body.ends_with(b"\r\n--test--\r\n"));
+        audio[22] = 2;
+        assert!(whisper_body("demo", &audio, "test").is_err());
+        assert!(whisper_body("demo", b"", "test").is_err());
     }
     #[test]
     fn gated_vm_requires_access_and_embeds_only_the_receiver() {

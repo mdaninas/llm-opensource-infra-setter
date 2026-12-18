@@ -37,6 +37,9 @@ pub struct Plan {
     pub model: String,
     pub revision: String,
     pub access: Option<hf_hub::Access>,
+    pub task: &'static str,
+    architecture: String,
+    pipeline: String,
     format: &'static str,
     file: String,
     weights: f64,
@@ -170,6 +173,9 @@ impl Plan {
             repo: repo.into(),
             revision: revision.into(),
             access: None,
+            task: "chat",
+            architecture: String::new(),
+            pipeline: String::new(),
             file: file.into(),
             format: if gguf { "GGUF" } else { "Safetensors" },
             model,
@@ -218,12 +224,107 @@ fn valid_gguf(file: &str) -> bool {
         && !lower.contains("-of-")
         && !lower.contains("mmproj")
         && !lower.contains("imatrix")
+        && !lower.split(['-', '_', '.']).any(|part| {
+            matches!(
+                part,
+                "mtp"
+                    | "draft"
+                    | "projector"
+                    | "adapter"
+                    | "lora"
+                    | "vocab"
+                    | "tokenizer"
+                    | "assistant"
+            )
+        })
         && !lower.contains("..")
         && file.len() <= 128
         && file.as_bytes()[0].is_ascii_alphanumeric()
         && file
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+// Hub tags describe the advertised task. They can be absent or broader than
+// the model's actual inputs, so prefer explicit architecture information.
+fn detect_task(data: &Value) -> ApiResult<&'static str> {
+    let config = &data["config"];
+    let tag = data["pipeline_tag"].as_str().unwrap_or("");
+    let arch = config["architectures"][0].as_str().unwrap_or("");
+    let family = config["model_type"].as_str().unwrap_or("");
+    if config["auto_map"]
+        .as_object()
+        .is_some_and(|m| !m.is_empty())
+    {
+        return Err(bad(
+            "Model menyertakan kode kustom. Pilih versi Transformers standar atau GGUF tanpa kode Python tambahan.",
+        ));
+    }
+    if arch == "WhisperForConditionalGeneration" || family == "whisper" {
+        return Ok("speech");
+    }
+    if matches!(tag, "text-classification" | "sentiment-analysis")
+        || arch.ends_with("ForSequenceClassification")
+    {
+        return Ok("classification");
+    }
+    if tag == "image-classification" || arch.ends_with("ForImageClassification") {
+        return Ok("image-classification");
+    }
+    if matches!(tag, "feature-extraction" | "sentence-similarity") {
+        return Ok("embedding");
+    }
+    if matches!(
+        tag,
+        "text2text-generation" | "translation" | "summarization"
+    ) || matches!(
+        family,
+        "t5" | "mt5" | "bart" | "mbart" | "marian" | "pegasus"
+    ) || matches!(
+        arch,
+        "T5ForConditionalGeneration"
+            | "MT5ForConditionalGeneration"
+            | "BartForConditionalGeneration"
+    ) {
+        return Ok("seq2seq");
+    }
+    if matches!(
+        tag,
+        "image-text-to-text"
+            | "image-to-text"
+            | "any-to-any"
+            | "video-text-to-text"
+            | "visual-question-answering"
+    ) || config.get("vision_config").is_some_and(Value::is_object)
+        || arch.ends_with("ForConditionalGeneration")
+            && (arch.contains("VL")
+                || arch.contains("Gemma")
+                || arch.contains("Llava")
+                || arch.contains("Vision"))
+        || arch.ends_with("ForImageTextToText")
+    {
+        return Ok("vision");
+    }
+    if tag == "text-generation"
+        || arch.ends_with("ForCausalLM")
+        || arch.ends_with("LMHeadModel")
+        || (tag.is_empty()
+            && matches!(
+                family,
+                "llama" | "mistral" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "phi3" | "gpt2"
+            ))
+    {
+        return Ok("chat");
+    }
+    Err(bad(format!(
+        "Belum ada runtime yang sesuai untuk tugas {} ({}). Pilih model percakapan, visi, Whisper, klasifikasi, embedding teks atau GGUF.",
+        if tag.is_empty() { "tanpa label" } else { tag },
+        if arch.is_empty() {
+            "arsitektur tidak diketahui"
+        } else {
+            arch
+        }
+    )))
 }
 fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
     if data["private"] == true {
@@ -258,11 +359,7 @@ fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
     if file.is_some() {
         return Err(bad("File GGUF tunggal tidak ditemukan di main."));
     }
-    if data["pipeline_tag"] != "text-generation" || data["config"]["auto_map"].is_object() {
-        return Err(bad(
-            "Gunakan model generasi teks tanpa kode kustom, atau repo GGUF satu file.",
-        ));
-    }
+    let task = detect_task(data)?;
     let mut total = 0u64;
     let mut first = "";
     for (name, size) in items {
@@ -281,7 +378,14 @@ fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
             "Tidak ada bobot Safetensors standar atau GGUF tunggal. File GGUF terpisah belum didukung.",
         ));
     }
-    Plan::build(repo, rev, first, total as f64 / GIB, false)
+    let mut plan = Plan::build(repo, rev, first, total as f64 / GIB, false)?;
+    plan.task = task;
+    plan.architecture = data["config"]["architectures"][0]
+        .as_str()
+        .unwrap_or("")
+        .into();
+    plan.pipeline = data["pipeline_tag"].as_str().unwrap_or("").into();
+    Ok(plan)
 }
 pub fn preset(source: &str) -> Option<Plan> {
     let &(repo, params, _) = PRESETS.iter().find(|m| m.0 == source)?;
@@ -339,6 +443,7 @@ mod tests {
         let mut data = json!({"sha":"a".repeat(40),"siblings":[
             {"rfilename":"model-Q8_0.gguf","size":8_000_000_000u64},
             {"rfilename":"mmproj-Q4_K_M.gguf","size":1024},
+            {"rfilename":"mtp-gemma-Q4_K_M.gguf","size":55_000_000},
             {"rfilename":"model-Q4_K_M.gguf","size":4_000_000_000u64}]});
         let plan = from_hub("demo/test", None, &data).unwrap();
         assert_eq!(plan.model, "hf.co/demo/test:model-Q4_K_M.gguf");
@@ -360,6 +465,44 @@ mod tests {
         );
         data["private"] = json!(true);
         assert!(from_hub("demo/test", None, &data).is_err());
+    }
+    #[test]
+    fn selects_runtime_from_architecture_and_task() {
+        for (tag, arch, task) in [
+            ("any-to-any", "Gemma4ForConditionalGeneration", "vision"),
+            (
+                "image-text-to-text",
+                "Qwen2_5_VLForConditionalGeneration",
+                "vision",
+            ),
+            ("", "MistralForCausalLM", "chat"),
+            (
+                "automatic-speech-recognition",
+                "WhisperForConditionalGeneration",
+                "speech",
+            ),
+            (
+                "text-classification",
+                "BertForSequenceClassification",
+                "classification",
+            ),
+            (
+                "image-classification",
+                "ViTForImageClassification",
+                "image-classification",
+            ),
+            ("sentence-similarity", "BertModel", "embedding"),
+            ("", "T5ForConditionalGeneration", "seq2seq"),
+        ] {
+            let data = json!({"sha":"a".repeat(40),"pipeline_tag":tag,"config":{"architectures":[arch]},
+                "siblings":[{"rfilename":"model.safetensors","size":15_992_595_884u64}]});
+            let plan = from_hub("demo/test", None, &data).unwrap();
+            assert_eq!(plan.task, task);
+            assert_eq!(plan.architecture, arch);
+            assert!(plan.options.iter().any(|o| o.gpu == "NVIDIA L4"));
+        }
+        assert!(detect_task(&json!({"pipeline_tag":"text-to-image"})).is_err());
+        assert!(detect_task(&json!({"pipeline_tag":"text-generation","config":{"auto_map":{"AutoModel":"custom.Class"}}})).is_err());
     }
     #[test]
     fn safetensors_sum_shards_and_avoid_undersized_gpus() {

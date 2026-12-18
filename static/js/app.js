@@ -66,12 +66,17 @@ function changeTheme(mode) {
 theme();
 systemTheme.addEventListener('change', () => theme());
 const current = () => {
-  const [page, id] = location.hash.slice(1).split('/');
+  const [page, id, child, conversation] = location.hash.slice(1).split('/');
+  if (page === 'instances' && id && ['chat','transcribe'].includes(child)) {
+    return { page: 'chat', speech: child === 'transcribe', vm: decodeURIComponent(id), id: conversation ? decodeURIComponent(conversation) : '' };
+  }
   return {
     page: nav.some(([key]) => key === page) ? page : 'instances',
     id: id ? decodeURIComponent(id) : ''
   };
 };
+const chatRoot = vm => vm ? '#instances/' + idPath(vm) + '/chat' : '#chat';
+const scopeQuery = vm => vm ? '?vm=' + idPath(vm) : '';
 function setDrawer(open) {
   if (!mobileNav?.isConnected) return;
   const visible = open && narrowScreen.matches;
@@ -102,11 +107,12 @@ function openNav() {
 narrowScreen.addEventListener('change', () => setDrawer(false));
 function newChat() {
   closeNav();
-  discardChatDraft();
-  if (location.hash === '#chat') {
+  const { vm } = current();
+  discardChatDraft(vm ? 'vm/' + vm + '/' : '');
+  if (location.hash === chatRoot(vm)) {
     navigate();
   } else {
-    location.hash = 'chat';
+    location.hash = chatRoot(vm);
   }
 }
 function brand() {
@@ -119,7 +125,7 @@ function brand() {
 }
 function paintHistory() {
   if (!historyHost) return;
-  const { id, page } = current();
+  const { id, page, vm } = current();
   const query = historySearch.hidden ? '' : historySearch.value.trim().toLocaleLowerCase('id');
   const rows = historyRows.filter((c) =>
     (c.title || 'Percakapan').toLocaleLowerCase('id').includes(query)
@@ -130,7 +136,7 @@ function paintHistory() {
           el(
             'a',
             {
-              href: '#chat/' + idPath(c.id),
+              href: chatRoot(vm) + '/' + idPath(c.id),
               class: 'history-link' + (page === 'chat' && c.id === id ? ' selected' : ''),
               'aria-current': page === 'chat' && c.id === id ? 'page' : null,
               title: c.title
@@ -156,15 +162,18 @@ function searchHistory(open) {
   }
 }
 async function refreshHistory() {
+  const { page, vm } = current();
+  if (page !== 'chat' || current().speech) return;
   const version = ++historyVersion;
-  const rows = await api('/conversations');
-  if (version === historyVersion) {
+  const rows = await api('/conversations' + scopeQuery(vm));
+  if (version === historyVersion && current().vm === vm) {
     historyRows = rows;
     paintHistory();
   }
 }
 async function fetchProviders() {
-  const list = await api('/providers');
+  // Managed VMs have their own chat entry and never enter the provider picker.
+  const list = (await api('/providers')).filter(p => !p.id.startsWith('gcp-vm-'));
   if (providerCount) {
     const count = list.filter((p) => p.enabled).length;
     providerCount.textContent = count + ' provider aktif';
@@ -252,21 +261,29 @@ async function renderPage() {
   const control = new AbortController();
   activeRoute = control;
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
-  const { page, id } = current();
+  const { page, id, vm, speech } = current();
   const [, , glyph] = nav.find(([key]) => key === page);
-  const label = nav.find(([key]) => key === page)[1];
+  const label = speech ? 'Transkripsi suara' : nav.find(([key]) => key === page)[1];
   document.title = label + ' · ' + (auth.app_name || 'LLM Dashboard');
   crumb.replaceChildren(
     icon('table', 16),
-    el('span', {}, 'Ruang kerja'),
+    vm ? el('a', { href: '#instances' }, 'Daftar VM') : el('span', {}, 'Ruang kerja'),
     icon('chevron', 12),
     el('strong', {}, label)
   );
   for (const a of document.querySelectorAll('.nav-link')) {
-    if (a.dataset.page === page) a.setAttribute('aria-current', 'page');
+    if (a.dataset.page === (vm ? 'instances' : page)) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
+  historyVersion++;
+  historyRows = [];
+  historySearch.value = '';
+  historySearch.hidden = true;
+  searchButton.setAttribute('aria-expanded', 'false');
+  historyHost.closest('.history-block').hidden = page !== 'chat' || !!speech;
+  mobileNav.querySelector('.nav-create').hidden = page !== 'chat' || !!speech;
   paintHistory();
+  if (page === 'chat') guarded(refreshHistory);
   const view = el(
     'div',
     { class: 'page ' + page + '-page' },
@@ -275,12 +292,17 @@ async function renderPage() {
   main.replaceChildren(view);
   const ctx = {
     id,
+    vm,
+    speech,
+    chatRoot: chatRoot(vm),
+    scope: scopeQuery(vm),
+    draftPrefix: vm ? 'vm/' + vm + '/' : '',
     signal: control.signal,
     refreshHistory,
     fetchProviders,
     renderVm,
     rememberChat(id) {
-      if (!control.signal.aborted) history.replaceState(null, '', '#chat/' + idPath(id));
+      if (!control.signal.aborted) history.replaceState(null, '', chatRoot(vm) + '/' + idPath(id));
       paintHistory();
     }
   };
@@ -341,7 +363,7 @@ function shell() {
       )
     );
   sidebar.append(
-    navLinks(nav.slice(0, 5), 'Ruang kerja'),
+    navLinks(nav.slice(0, 5).filter(([page]) => page !== 'chat'), 'Ruang kerja'),
     navLinks(nav.slice(5), 'Konfigurasi')
   );
   sidebar.addEventListener('click', (event) => {
@@ -458,7 +480,6 @@ function shell() {
   };
   vmTimer = setInterval(tick, 30000);
   tick();
-  guarded(refreshHistory);
   guarded(fetchProviders);
   renderPage();
 }
@@ -515,7 +536,7 @@ window.addEventListener('hashchange', () => {
 });
 document.addEventListener('keydown', (e) => {
   if (!main?.isConnected || e.isComposing || document.querySelector('dialog[open]')) return;
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+  if (current().page === 'chat' && !current().speech && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     searchHistory(true);
     return;

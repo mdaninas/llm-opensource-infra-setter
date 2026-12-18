@@ -209,6 +209,7 @@ export async function providerPage(view, ctx) {
           }), 'small');
           controls.append(enable);
         }
+        if (!p.managed && p.enabled) controls.append(button('Buka Chat', 'chat', () => useCloudModel(p.id, p.models[0] || ''), 'small'));
         controls.append(test);
         if (!p.managed) controls.append(button('Edit', 'edit', () => editor(p), 'small'));
         if (!p.builtin && !p.managed)
@@ -247,7 +248,7 @@ export async function providerPage(view, ctx) {
             el('dt', {}, p.managed ? 'Model deployment' : 'Model manual'),
             el('dd', {}, p.models.length),
             el('dt', {}, p.managed ? 'Autentikasi' : 'API key'),
-            el('dd', {}, p.managed ? (p.id.startsWith('gcp-vm-') ? 'Google Cloud IAP' : 'Google Cloud IAM') : p.has_key ? p.key_hint || 'Tersedia' : 'Belum diisi')
+            el('dd', {}, p.managed ? 'Google Cloud IAM' : p.has_key ? p.key_hint || 'Tersedia' : 'Belum diisi')
           ),
           controls,
           info

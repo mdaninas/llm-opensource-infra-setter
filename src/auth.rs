@@ -121,7 +121,10 @@ pub async fn require_auth(State(st): State<Shared>, req: Request, next: Next) ->
     if !open && !st.cfg.auth_enabled() && cloud_access_enabled(&st) && !local_host(host) {
         return AppError(StatusCode::FORBIDDEN, "Buka dashboard melalui alamat loopback atau aktifkan login.".into()).into_response();
     }
-    if path.starts_with("/api/cloud/") {
+    // VM history and inference use the regular conversation routes with a query scope.
+    let scoped_chat = req.uri().query().is_some()
+        && (path == "/api/chat/stream" || path.starts_with("/api/conversations"));
+    if path.starts_with("/api/cloud/") || scoped_chat {
         if !cloud_access_enabled(&st) {
             return AppError(StatusCode::FORBIDDEN, "Atur APP_PASSWORD untuk provisioning dari jaringan.".into()).into_response();
         }
@@ -129,7 +132,7 @@ pub async fn require_auth(State(st): State<Shared>, req: Request, next: Next) ->
             return AppError(StatusCode::FORBIDDEN, "Buka provisioning dari dashboard ini.".into()).into_response();
         }
     }
-    let google_flow = path.starts_with("/api/cloud/") || path == "/oauth/google/callback";
+    let google_flow = scoped_chat || path.starts_with("/api/cloud/") || path == "/oauth/google/callback";
     let mut response = next.run(req).await;
     if google_flow {
         let headers = response.headers_mut();

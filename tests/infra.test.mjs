@@ -1,9 +1,31 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { insertSpeech, wav } from '../static/js/speech.js';
 import { recommend, vmCost, readyToDeploy } from '../static/js/pages/compute.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
 const base = { ...example, bits: 16, tokens: 8192, parallel: 1, capacity: 24, reserve: 15 };
+test('dictation replaces the selected text, preserves the rest and triggers draft saving', () => {
+  const events = [];
+  const input = {
+    value: 'ini[pilih]saya', selectionStart: 3, selectionEnd: 10,
+    setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
+    dispatchEvent(event) { events.push(event.type); }
+  };
+  insertSpeech(input, ' pesan ');
+  insertSpeech(input, ' ');
+  assert.equal(input.value, 'ini pesan saya');
+  assert.deepEqual(events, ['input']);
+});
+test('Whisper recording uses mono 16 kHz PCM with bounded samples', () => {
+  const buffer = wav([-2, 0.5, 2]);
+  const data = new DataView(buffer);
+  assert.equal(Buffer.from(buffer, 0, 4).toString(), 'RIFF');
+  assert.equal(data.getUint16(22, true), 1);
+  assert.equal(data.getUint32(24, true), 16000);
+  assert.equal(data.getUint32(40, true), 6);
+  assert.deepEqual([44,46,48].map(offset => data.getInt16(offset, true)), [-32768,16384,32767]);
+});
 test('recommend a compatible GPU for larger models with regional and CPU overrides', () => {
   const cpu = { gpu: '', zones: ['asia-southeast2-a'], rate: 0.09 };
   const t4 = { gpu: 'T4', zones: ['asia-southeast2-b'], rate: 0.6 };

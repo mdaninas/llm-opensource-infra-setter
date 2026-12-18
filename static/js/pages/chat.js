@@ -15,6 +15,8 @@ import {
 } from '../ui.js';
 import { modelPicker, stream, applyEvent, formatted, textContent } from '../models.js';
 
+import { dictation, transcriptionPage } from '../speech.js';
+
 const samples = [
   [
     'code',
@@ -50,7 +52,7 @@ export function clearChatDrafts() {
   } catch {}
 }
 
-function save(p) {
+function save(p, scope) {
   const payload = JSON.parse(
     JSON.stringify({
       title: p.title,
@@ -62,7 +64,7 @@ function save(p) {
   );
   const task = (pendingSaves.get(p.id) || Promise.resolve())
     .catch(() => {})
-    .then(() => api('/conversations/' + idPath(p.id), { method: 'PUT', body: payload }));
+    .then(() => api('/conversations/' + idPath(p.id) + scope, { method: 'PUT', body: payload }));
   pendingSaves.set(p.id, task);
   const done = () => {
     if (pendingSaves.get(p.id) === task) pendingSaves.delete(p.id);
@@ -143,22 +145,35 @@ function settings(params, apply) {
 }
 export async function chatPage(view, ctx) {
   if (ctx.id && pendingSaves.has(ctx.id)) await pendingSaves.get(ctx.id);
-  const [providers, existing] = await Promise.all([
-    ctx.fetchProviders(),
-    ctx.id ? api('/conversations/' + idPath(ctx.id), { signal: ctx.signal }) : null
-  ]);
-  if (ctx.signal.aborted) return;
+  const { scope, signal } = ctx;
+  const vm = ctx.vm ? (await api('/cloud/vms', { signal })).deployments.find(r => r.id === ctx.vm) : null;
+  if (ctx.vm && !vm) throw new Error('VM ini tidak ditemukan dalam project aktif.');
+  if (vm && (vm.task === 'speech') !== ctx.speech) throw new Error('Buka layanan dari kartu VM yang sesuai.');
+  if (ctx.speech) return transcriptionPage(view, vm, signal);
+  const providers = vm ? [] : await ctx.fetchProviders();
+  const singleInput = ['classification', 'image-classification', 'embedding', 'seq2seq'].includes(vm?.task);
+  const classifyImage = vm?.task === 'image-classification';
+  const allowImages = !singleInput || classifyImage;
+  const existing = ctx.id ? await api('/conversations/' + idPath(ctx.id) + scope, { signal }) : null;
+  if (signal.aborted) return;
+  const fixed = vm && { provider_id: 'gcp-vm-' + vm.id, model: vm.model };
+  if (vm && existing && (existing.provider_id !== fixed.provider_id || existing.model !== vm.model))
+    throw new Error('Percakapan ini berasal dari VM lain.');
+  const preference = store.get('model', {});
   const doc = existing || {
-    title: 'Percakapan baru',
-    messages: [],
-    params: {},
-    ...store.get('model', {})
+    title: 'Percakapan baru', messages: [], params: {},
+    ...(fixed || (preference.provider_id?.startsWith('gcp-vm-') ? {} : preference))
   };
-  const picker = modelPicker(providers, doc, ctx.signal);
-  const hasProvider = providers.some((p) => p.enabled);
+  const picker = vm ? null : modelPicker(providers, doc, signal);
+  const hasProvider = vm ? vm.status === 'ready' : providers.some((p) => p.enabled);
+  function targetModel() {
+    if (!hasProvider) throw new Error(vm ? 'Nyalakan VM dari Daftar VM terlebih dahulu.' : 'Aktifkan provider.');
+    return fixed || picker.value();
+  }
+  const draftKey = () => ctx.draftPrefix + (doc.id || '');
   let controller,
     busy = false,
-    attachments = draftImages.get(ctx.id) || [],
+    attachments = draftImages.get(draftKey()) || [],
     loadingImages = 0;
   const stage = el('div', { class: 'chat-transcript', role: 'region', 'aria-label': 'Isi percakapan', tabindex: '0' });
   const input = el('textarea', {
@@ -168,11 +183,11 @@ export async function chatPage(view, ctx) {
     placeholder: hasProvider ? 'Tulis pesan untuk model…' : 'Tulis draf pesan…'
   });
   try {
-    input.value = sessionStorage.getItem(draftPrefix + ctx.id) || '';
+    input.value = sessionStorage.getItem(draftPrefix + draftKey()) || '';
   } catch {}
   function rememberDraft() {
     if (ctx.signal.aborted) return;
-    const id = doc.id || '';
+    const id = draftKey();
     if (attachments.length) draftImages.set(id, attachments);
     else draftImages.delete(id);
     try {
@@ -187,8 +202,8 @@ export async function chatPage(view, ctx) {
         el(
           'span',
           { class: 'file-chip' },
-          icon('attach', 14),
-          file.name,
+          el('img', { class: 'chat-preview', src: file.data, alt: file.name }),
+          el('span', { class: 'file-name', title: file.name }, file.name),
           button(
             'Lepas ' + file.name,
             'close',
@@ -204,42 +219,62 @@ export async function chatPage(view, ctx) {
       )
     );
   }
+  async function addImages(files) {
+    if (busy || signal.aborted || !allowImages) return;
+    if (classifyImage && files.length + attachments.length > 1)
+      return notify('Gunakan satu gambar per klasifikasi.', true);
+    loadingImages++;
+    updateSend();
+    try {
+      for (const f of files) {
+        if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(f.type)) {
+          notify('Gunakan gambar PNG, JPEG, WebP, atau GIF.', true);
+          continue;
+        }
+        const data = await new Promise((resolve, reject) => {
+          if (f.size > 20 * 1024 ** 2) return reject(new Error('Gambar terlalu besar. Gunakan gambar di bawah 20 MB.'));
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(new Error('Gagal membaca gambar.'));
+          reader.readAsDataURL(f);
+        });
+        if (signal.aborted) return;
+        if (attachments.reduce((n,a) => n + a.data.length, data.length) > 30 * 1024 ** 2)
+          throw new Error('Batas lampiran tercapai. Kurangi ukuran gambar.');
+        attachments.push({ name: f.name || 'Gambar ' + (attachments.length + 1), data });
+        rememberDraft();
+        drawAttachments();
+      }
+    } catch (err) {
+      if (!signal.aborted) notify(err.message, true);
+    } finally {
+      loadingImages--;
+      updateSend();
+    }
+  }
   const file = el('input', {
-    type: 'file',
-    accept: 'image/png,image/jpeg,image/webp,image/gif',
-    multiple: true,
-    hidden: true,
-    onchange: async () => {
+    type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif', multiple: true, hidden: true,
+    onchange: () => {
       const files = Array.from(file.files);
       file.value = '';
-      loadingImages++;
-      updateSend();
-      try {
-        for (const f of files) {
-          if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(f.type)) {
-            notify('Gunakan gambar PNG, JPEG, WebP, atau GIF.', true);
-            continue;
-          }
-          const data = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = () => reject(new Error('Gagal membaca gambar.'));
-            reader.readAsDataURL(f);
-          });
-          if (ctx.signal.aborted) return;
-          attachments.push({ name: f.name, data });
-          rememberDraft();
-        }
-        drawAttachments();
-      } catch (err) {
-        notify(err.message, true);
-      } finally {
-        loadingImages--;
-        updateSend();
-      }
+      addImages(files);
     }
   });
+  document.addEventListener('paste', e => {
+    if (busy || !allowImages || e.defaultPrevented || document.querySelector('dialog[open]') ||
+        (e.target !== input && e.target.closest?.('input,textarea,select,[contenteditable]'))) return;
+    const { files, items } = e.clipboardData || {};
+    const images = (files?.length ? Array.from(files) : Array.from(items || [], item => item.getAsFile()))
+      .filter(f => f?.type.startsWith('image/'));
+    if (!images.length) return;
+    e.preventDefault();
+    input.focus({ preventScroll: true });
+    addImages(images);
+  }, { signal });
   const attach = button('Lampirkan gambar', 'attach', () => file.click(), 'quiet chat-attach');
+  attach.hidden = !allowImages;
+  attach.title = 'Lampirkan gambar atau tempel dengan Ctrl+V';
+  const voice = dictation(input, signal, updateSend);
   const send = button(
     'Kirim pesan',
     'send',
@@ -252,9 +287,10 @@ export async function chatPage(view, ctx) {
     el('kbd', {}, 'Shift + Enter'), 'baris baru'
   );
   function updateSend() {
-    send.disabled = !busy && (!hasProvider || loadingImages > 0 || (!input.value.trim() && !attachments.length));
+    send.disabled = !busy && (!hasProvider || voice.active() || loadingImages > 0 ||
+      (classifyImage ? !attachments.length : !input.value.trim() && !attachments.length));
     const label = busy ? 'Model sedang merespons…' : loadingImages ? 'Memuat gambar…'
-      : !hasProvider && (input.value || attachments.length) ? 'Aktifkan provider untuk mengirim.' : '';
+      : !hasProvider && (input.value || attachments.length) ? (vm ? 'VM belum siap.' : 'Aktifkan provider untuk mengirim.') : '';
     if (status.textContent !== label) status.textContent = label;
     keyHint.hidden = !hasProvider || busy || loadingImages > 0;
   }
@@ -270,8 +306,11 @@ export async function chatPage(view, ctx) {
   function setBusy(value) {
     busy = value;
     attach.disabled = value;
-    picker.provider.disabled = value || !hasProvider;
-    picker.input.disabled = value || !picker.provider.value;
+    voice.button.disabled = value;
+    if (picker) {
+      picker.provider.disabled = value || !hasProvider;
+      picker.input.disabled = value || !picker.provider.value;
+    }
     send.replaceChildren(el('span', {}, value ? 'Hentikan' : 'Kirim'), icon(value ? 'stop' : 'send', 16));
     send.title = value ? 'Hentikan respons' : 'Kirim pesan';
     send.setAttribute('aria-label', send.title);
@@ -280,6 +319,13 @@ export async function chatPage(view, ctx) {
     more.disabled = value || !doc.id;
   }
   function drawEmpty() {
+    const taskHint = {
+      vision: 'Tempel gambar dengan Ctrl+V atau tulis pesan.',
+      'image-classification': 'Tempel satu gambar dengan Ctrl+V untuk melihat prediksi kelas.',
+      classification: 'Kirim teks untuk melihat prediksi kelas.',
+      embedding: 'Kirim teks untuk menghasilkan vektor embedding.',
+      seq2seq: 'Masukkan teks sesuai tugas model, misalnya untuk diterjemahkan atau diringkas.'
+    }[vm?.task];
     return el(
       'div',
       { class: 'chat-welcome' },
@@ -291,10 +337,10 @@ export async function chatPage(view, ctx) {
         'p',
         {},
         hasProvider
-          ? 'Tulis prompt sendiri atau mulai dari salah satu contoh.'
-          : 'Jalankan model di Google Cloud atau hubungkan provider untuk mulai chat.'
+          ? taskHint || 'Tulis prompt sendiri atau mulai dari salah satu contoh.'
+          : vm ? 'VM belum siap. Riwayat tetap dapat dibaca.' : 'Hubungkan provider untuk mulai chat.'
       ),
-      hasProvider
+      hasProvider && (!taskHint || vm.task === 'vision')
         ? el(
             'div',
             { class: 'chat-prompts' },
@@ -318,7 +364,7 @@ export async function chatPage(view, ctx) {
               )
             )
           )
-        : el('div', { class: 'actions chat-connect' },
+        : hasProvider ? null : vm ? el('a', { class: 'btn', href: '#instances' }, 'Daftar VM') : el('div', { class: 'actions chat-connect' },
             el('a', { class: 'btn primary', href: '#server' }, icon('server', 16), 'Deploy model ke GCP'),
             el('a', { class: 'btn', href: '#providers' }, icon('provider', 16), 'Hubungkan provider'))
     );
@@ -360,18 +406,18 @@ export async function chatPage(view, ctx) {
       const tools = group(
         button('Salin pesan', 'copy', () => copy(textContent(m.content)), 'icon-only quiet small')
       );
-      if (user)
+      if (hasProvider && user)
         tools.append(
           button('Edit dan kirim ulang', 'edit', () => editAt(i), 'icon-only quiet small')
         );
-      else if (i === doc.messages.length - 1)
+      else if (hasProvider && i === doc.messages.length - 1)
         tools.append(
           button(
             'Buat ulang respons',
             'refresh',
             () =>
               guarded(async () => {
-                picker.value();
+                targetModel();
                 doc.messages.pop();
                 await generate();
               }),
@@ -396,7 +442,7 @@ export async function chatPage(view, ctx) {
     form.onsubmit = (e) => {
       e.preventDefault();
       guarded(async () => {
-        picker.value();
+        targetModel();
         const value = edit.value.trim();
         if (!value) return;
         if (Array.isArray(m.content))
@@ -412,21 +458,21 @@ export async function chatPage(view, ctx) {
     };
   }
   async function persist() {
-    if (doc.id) return save(doc);
-    const created = await api('/conversations', { method: 'POST', body: doc });
+    if (doc.id) return save(doc, scope);
+    const created = await api('/conversations' + scope, { method: 'POST', body: doc });
     doc.id = created.id;
     if (!ctx.signal.aborted) {
-      discardChatDraft();
+      discardChatDraft(ctx.draftPrefix);
       rememberDraft();
     }
     ctx.rememberChat(doc.id);
     await ctx.refreshHistory();
   }
   async function generate() {
-    const target = picker.value();
+    const target = targetModel();
     Object.assign(doc, target);
-    store.set('model', target);
-    const history = doc.messages
+    if (!vm) store.set('model', target);
+    const history = (singleInput ? doc.messages.slice(-1) : doc.messages)
       .filter((m) => m.role === 'user' || (m.role === 'assistant' && textContent(m.content)))
       .map(({ role, content }) => ({ role, content }));
     if (doc.params.system) history.unshift({ role: 'system', content: doc.params.system });
@@ -457,7 +503,7 @@ export async function chatPage(view, ctx) {
         (ev) => {
           applyEvent(message, ev);
           if (!raf) raf = requestAnimationFrame(update);
-        }
+        }, scope
       );
     } catch (err) {
       if (!doc.messages.includes(message)) doc.messages.push(message);
@@ -470,19 +516,21 @@ export async function chatPage(view, ctx) {
       setBusy(false);
       replaceMessages();
       stage.scrollTop = atEnd ? stage.scrollHeight : readingPosition;
-      if (doc.id) await save(doc);
+      if (doc.id) await save(doc, scope);
       if (!ctx.signal.aborted && !matchMedia('(pointer: coarse)').matches) input.focus({ preventScroll: true });
     }
   }
   async function submit() {
     if (busy) return;
+    if (voice.active()) throw new Error('Hentikan dikte sebelum mengirim.');
+    if (classifyImage && !attachments.length) throw new Error('Lampirkan satu gambar untuk diklasifikasikan.');
     if (loadingImages) throw new Error('Tunggu hingga gambar selesai dimuat.');
     const text = input.value.trim();
     if (!text && !attachments.length) {
       input.focus();
       return;
     }
-    picker.value();
+    targetModel();
     const content = attachments.length
       ? [
           ...(text ? [{ type: 'text', text }] : []),
@@ -510,7 +558,7 @@ export async function chatPage(view, ctx) {
     () =>
       settings(doc.params, async (data) => {
         doc.params = data;
-        if (doc.id) await save(doc);
+        if (doc.id) await save(doc, scope);
         notify('Parameter disimpan.');
       }),
     'chat-settings'
@@ -554,11 +602,11 @@ export async function chatPage(view, ctx) {
             () =>
               guarded(async () => {
                 if (!confirm('Hapus percakapan ini secara permanen?')) return;
-                await api('/conversations/' + idPath(doc.id), { method: 'DELETE' });
-                discardChatDraft(doc.id);
+                await api('/conversations/' + idPath(doc.id) + scope, { method: 'DELETE' });
+                discardChatDraft(draftKey());
                 modal.close();
                 await ctx.refreshHistory();
-                location.hash = 'chat';
+                location.hash = ctx.chatRoot;
               }),
             'danger'
           )
@@ -568,7 +616,7 @@ export async function chatPage(view, ctx) {
       e.preventDefault();
       guarded(async () => {
         doc.title = title.value.trim() || 'Percakapan';
-        if (doc.id) await save(doc);
+        if (doc.id) await save(doc, scope);
         await ctx.refreshHistory();
         modal.close();
       });
@@ -581,14 +629,18 @@ export async function chatPage(view, ctx) {
     { class: 'chat-composer' },
     attached,
     input,
-    el('div', { class: 'chat-compose-actions' }, group(file, attach, status), group(keyHint, send))
+    voice.status,
+    el('div', { class: 'chat-compose-actions' }, group(file, attach, voice.button, status), group(keyHint, send))
   );
   view.replaceChildren(
-    heading('Ruang chat', 'Uji model dan amati responsnya secara langsung.'),
+    vm ? heading(vm.name, vm.project + ' · ' + vm.zone, el('a', { class: 'btn small', href: '#instances' }, 'Daftar VM'))
+      : heading('Chat provider', 'Percakapan dengan provider eksternal.'),
     el(
       'section',
       { class: 'chat-room', 'aria-label': 'Ruang percakapan' },
-      el('div', { class: 'chat-toolbar' }, picker.view, group(settingsButton, more)),
+      el('div', { class: 'chat-toolbar' }, vm
+        ? el('div', { class: 'vm-chat-model' }, el('small', {}, hasProvider ? 'Model VM' : 'VM belum siap'), el('strong', { title: vm.model }, vm.model))
+        : picker.view, group(singleInput ? null : settingsButton, more)),
       stage,
       el('div', { class: 'chat-composer-wrap' }, composer)
     )

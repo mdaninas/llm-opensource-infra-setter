@@ -17,6 +17,7 @@ const art = {
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   send: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  mic: '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/>',
   attach: '<path d="m8 14 7-7a2 2 0 0 1 3 3l-9 9a4 4 0 0 1-6-6L13 3"/>',
   chevron: '<path d="m9 18 6-6-6-6"/>',
   menu: '<path d="M3 6h18M3 12h18M3 18h18"/>',

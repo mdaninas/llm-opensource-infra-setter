@@ -142,8 +142,8 @@ export function modelPicker(providers, selected = {}, signal) {
     }
   };
 }
-export async function stream(payload, signal, receive) {
-  const res = await request('/chat/stream', { method: 'POST', body: payload, signal });
+export async function stream(payload, signal, receive, scope = '') {
+  const res = await request('/chat/stream' + scope, { method: 'POST', body: payload, signal });
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '',
     terminal = false;

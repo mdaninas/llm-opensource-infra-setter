@@ -7,7 +7,7 @@ mod metrics;
 use crate::{ApiResult, AppError, Shared, auth, bad, db, gcp, not_found, providers, system};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response, Sse,
@@ -86,6 +86,7 @@ pub fn router() -> Router<Shared> {
         .route("/api/cloud/vm-check", post(crate::vm_check::check))
         .route("/api/cloud/vm-check/enable", post(crate::compute::enable_checks))
         .route("/api/cloud/vms/{id}/{action}", post(crate::compute::action))
+        .route("/api/cloud/vms/{id}/transcribe", post(crate::compute::transcribe))
         .route("/api/cloud/oauth/configure", post(crate::cloud_oauth::configure))
         .route("/api/cloud/oauth/start", post(crate::cloud_oauth::start))
         .route("/api/cloud/oauth/disconnect", post(crate::cloud_oauth::disconnect))
@@ -399,7 +400,22 @@ fn check_params(params: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-async fn chat(State(st): State<Shared>, Json(body): Json<Chat>) -> ApiResult<Response> {
+async fn chat(
+    State(st): State<Shared>,
+    Query(scope): Query<history::Scope>,
+    Json(body): Json<Chat>,
+) -> ApiResult<Response> {
+    let target = scope.target(&st, true).await?;
+    history::check_binding(target.as_ref(), Some(&body.provider_id), Some(&body.model))?;
+    if let Some(id) = &body.ref_id {
+        let row = st.db.query_one("SELECT provider_id FROM conversations WHERE id=?", [id])?;
+        if let Some(row) = row {
+            let provider = row["provider_id"].as_str().unwrap_or_default();
+            history::check_binding(target.as_ref(), Some(provider), None)?;
+        } else if target.is_some() {
+            return Err(not_found("Percakapan VM tidak ditemukan."));
+        }
+    }
     let p = provider(&st, &body.provider_id)?;
     p.check_model(&body.model)?;
     if body.model.trim().is_empty() || body.messages.is_empty() {

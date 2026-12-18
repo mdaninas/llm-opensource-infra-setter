@@ -191,6 +191,13 @@ def check_api(api, mock, legacy, password):
     cid = conv["id"]
     conv_path = "/api/conversations/" + cid
     chat = {"provider_id": pid, "model": "mock-reasoner", "messages": messages, "ref_id": cid}
+    managed = {**chat, "provider_id": "gcp-vm-unavailable"}
+    call("/api/conversations", "POST", managed, status=400)
+    call(conv_path, "PUT", managed, status=400)
+    call("/api/chat/stream", "POST", managed, status=400)
+    call("/api/conversations?vm=unavailable", status=404)
+    call("/api/conversations?vm=unavailable", status=403, headers={"Sec-Fetch-Site": "cross-site"})
+    call("/api/chat/stream?vm=unavailable", "POST", chat, status=404)
     events = call("/api/chat/stream", "POST", chat)
     assert events[0]["type"] == "start"
     deltas = [e for e in events if e["type"] == "delta"]
