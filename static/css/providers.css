@@ -268,6 +268,21 @@
   font-variant-numeric: tabular-nums;
 }
 .vm-quota strong { display: block; margin-bottom: 4px; }
+.vm-cpu:not([hidden]) {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.vm-cpu p { margin: 0; }
+.vm-cpu small { color: var(--muted); line-height: 1.4; }
+.vm-cpu .btn { margin-top: 4px; }
 .gpu-requests {
   font-size: 13px;
   gap: 12px;

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { insertSpeech, wav } from '../static/js/speech.js';
-import { recommend, vmCost, readyToDeploy } from '../static/js/pages/compute.js';
+import { recommend, vmCost, readyToDeploy, needsCpuAlternative } from '../static/js/pages/compute.js';
 import { canRequestBoth, quotaReason, quotaWarning, requestTarget, syncRequest } from '../static/js/pages/gpu-quota.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
@@ -40,6 +40,25 @@ test('recommend a compatible GPU for larger models with regional and CPU overrid
   const price = vmCost(t4, 60);
   assert.equal(price.hourly, t4.rate + 0.005 + price.diskMonth / 730);
   assert.ok(vmCost(t4, 80).hourly > price.hourly);
+});
+test('automatic CPU alternatives require verified zero remaining quota on a GPU', () => {
+  const gpu = { gpu: 'NVIDIA L4' };
+  const zero = { quota: { remaining: 0 } };
+  assert.ok(needsCpuAlternative(gpu, { ...zero, price_error: 'Cloud Billing disabled' }));
+  for (const check of [null, {}, { quota: { remaining: null } }, { quota: { remaining: 1 } },
+    { ...zero, quota_error: '403' }]) assert.equal(needsCpuAlternative(gpu, check), false);
+  assert.equal(needsCpuAlternative({ gpu: '' }, zero), false);
+});
+test('GGUF CPU plans scale cores with weight size and retain compatible regional choices', () => {
+  const options = ['asia-southeast2', 'asia-southeast1'].flatMap(region =>
+    [2,4,8,16].map(cpu => ({ gpu:'', cpu, ram:4*cpu, zones:[region + '-a'] })));
+  const region = 'asia-southeast1';
+  for (const [weights, cores] of [[1,2], [2,4], [4.64,8], [12,16]]) {
+    const pick = recommend({format:'GGUF', weights, options}, 'cpu', region);
+    assert.equal(pick.cpu, cores);
+    assert.deepEqual(pick.zones, [region + '-a']);
+  }
+  assert.equal(recommend({format:'GGUF', weights:4, options}, 'cpu', 'other'), undefined);
 });
 test('cloud prices replace every local rate and GPU checks fail closed', () => {
   const machine = { gpu: 'NVIDIA L4', rate: 99 };

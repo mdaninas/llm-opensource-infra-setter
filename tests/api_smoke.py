@@ -153,6 +153,10 @@ def check_api(api, mock, legacy, password):
     assert not vm_catalog["deployments"] and len(vm_catalog["models"]) >= 4
     plan = call("/api/cloud/vm-plan", "POST", {"model": vm_catalog["models"][0]["id"]}, headers=proxied)
     assert plan["format"] == "GGUF" and any(o["gpu"] == "NVIDIA T4" for o in plan["options"])
+    alt = call("/api/cloud/vm-gguf", "POST", {"model": vm_catalog["models"][0]["id"]}, headers=proxied)
+    assert alt["model"] == plan["model"] and any(not o["gpu"] for o in alt["options"])
+    call("/api/cloud/vm-gguf", "POST", {"model": "https://example.org/team/model"}, status=400)
+    call("/api/cloud/vm-gguf", "POST", {"model": "demo/test"}, status=403, headers={"Sec-Fetch-Site": "cross-site"})
     call("/api/cloud/vm-plan", "POST", {"model": "https://example.org/team/model"}, status=400)
     invalid_hub = {"token": "invalid-hub-key"}
     assert invalid_hub["token"] not in str(call("/api/cloud/hf-hub", "POST", invalid_hub, status=400, headers=proxied))

@@ -20,9 +20,18 @@ const choices = (data, mode) => data.options.filter(c =>
 
 export function recommend(data, mode = 'auto', region = '') {
   const available = choices(data, mode).filter(c => !region || inRegion(c, region));
+  if (mode === 'cpu') {
+    // The planner already filters by RAM. Give larger GGUF models more cores for inference.
+    const cores = data.weights <= 1.5 ? 2 : data.weights <= 3 ? 4 : data.weights <= 8 ? 8 : 16;
+    return available.find(c => c.cpu >= cores) || available[0];
+  }
   const wantGpu = mode === 'gpu' || (mode === 'auto' && (data.format === 'Safetensors' || data.weights > 3));
   // Options are ordered by proximity (Jakarta first) and then by machine size.
   return available.find(c => Boolean(c.gpu) === wantGpu) || available[0];
+}
+
+export function needsCpuAlternative(machine, check) {
+  return !!machine?.gpu && !check?.quota_error && check?.quota?.remaining === 0;
 }
 
 export function vmCost(machine, disk, rates) {
@@ -139,6 +148,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     const region = el('select'), zone = el('select'), machine = el('select');
     const disk = el('input', { type: 'number', max: 200, required: true });
     const plan = el('div', { class: 'vm-estimate', 'aria-live': 'polite' });
+    const alternative = el('section', { class: 'vm-cpu', hidden: true, 'aria-live': 'polite' });
     const hub = el('div', { class: 'vm-hub', hidden: true, 'aria-live': 'polite' });
     const consent = el('input', { type: 'checkbox', required: true });
     const submit = el('button', { class: 'btn primary', type: 'submit', disabled: true }, 'Buat VM dan deploy');
@@ -150,18 +160,19 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       hub,
       el('div', { class: 'form-grid' }, field('Pilihan cepat', preset), field('Akselerasi', mode)),
       el('div', { class: 'form-grid' }, field('Nama VM', name), field('Region', region)),
-      plan, advanced,
+      plan, alternative, advanced,
       project ? el('label', { class: 'check cloud-consent' }, consent,
         el('span', {}, 'Saya menyetujui biaya VM dan disk, aktivasi Compute Engine dan IAP serta firewall khusus IAP di jaringan default. Menutup dashboard tidak mematikan VM.')) : null,
       project ? group(submit) : null);
     const modal = dialog('Buat VM Compute Engine', form);
     modal.classList.add('vm-dialog');
-    let saving = false, data, current, source, pending, request, check, checking;
+    let saving = false, data, current, source, pending, request, check, checking, original;
     function cancel() {
       clearTimeout(pending);
       request?.abort();
       checking?.abort();
       check = null;
+      alternative.hidden = true;
     }
     modal.addEventListener('close', cancel, { once: true });
     signal.addEventListener('abort', () => modal.close(), { once: true });
@@ -221,8 +232,73 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         }
       }
     }
+    function useCpu(gguf, cpu, cpuZone) {
+      original ??= { link: link.value, preset: preset.value, mode: mode.value, region: region.value,
+        machine: current.machine, zone: zone.value, disk: disk.valueAsNumber, repo: data.repo };
+      if (data.format !== 'GGUF') {
+        preset.value = '';
+        link.value = 'https://huggingface.co/' + gguf.repo + '/blob/main/' + gguf.file;
+      }
+      mode.value = 'cpu';
+      lookup(0, { region: region.value, machine: cpu.machine, zone: cpuZone }, gguf);
+    }
+
+    function restoreGpu() {
+      const previous = original;
+      original = null;
+      link.value = previous.link;
+      preset.value = previous.preset;
+      mode.value = previous.mode;
+      lookup(0, previous);
+    }
+
+    async function showCpuAlternative(signal) {
+      alternative.hidden = false;
+      alternative.replaceChildren(el('strong', {}, 'Alternatif CPU'));
+      if (data.access && !data.access.allowed) {
+        alternative.append(el('p', {}, 'Verifikasi akses model di Hugging Face untuk mencari GGUF.'));
+        return;
+      }
+      if (data.format !== 'GGUF' && !['chat', 'vision'].includes(data.task)) {
+        alternative.append(el('p', {}, 'GGUF di CPU hanya tersedia untuk model chat. Pilih model lain atau periksa kuota GPU.'));
+        return;
+      }
+      const status = el('p', { role: 'status' }, 'Mencari versi GGUF dari ' + data.repo + ' di Hugging Face…');
+      alternative.append(status);
+      const options = { method: 'POST', signal };
+      try {
+        const gguf = data.format === 'GGUF' ? data :
+          await api('/cloud/vm-gguf', { ...options, body: { model: source } });
+        if (signal.aborted) return;
+        const cpu = recommend(gguf, 'cpu', region.value);
+        if (!cpu || gguf.format !== 'GGUF') throw new Error('Belum ada mesin CPU yang cocok untuk GGUF ini di region pilihan.');
+        const cpuZone = cpu.zones.includes(zone.value) ? zone.value : cpu.zones[0];
+        const price = el('small', {}, 'Memeriksa harga CPU di GCP…');
+        status.replaceWith(
+          el('p', {}, httpLink('https://huggingface.co/' + gguf.repo, gguf.repo), ' · ', gguf.file),
+          el('p', {}, cpu.machine + ' · ' + cpu.cpu + ' vCPU · ' + cpu.ram + ' GiB RAM · ' + cpu.disk + ' GB disk'),
+          el('small', {}, cpuZone + ' · Bobot ≈ ' + gguf.weights.toFixed(2) + ' GiB · RAM minimum ≈ ' + gguf.ram + ' GiB'),
+          price,
+          el('small', {}, 'Ollama di CPU hanya mendukung chat teks di dashboard ini. Respons bisa lebih lambat.'),
+          ...(gguf.access && !gguf.access.allowed ? [el('p', {}, 'Versi ini memerlukan izin Hugging Face sebelum deploy.')] : []),
+          button('Gunakan GGUF di CPU', 'server', () => useCpu(gguf, cpu, cpuZone), 'primary small')
+        );
+        const rates = await api('/cloud/vm-check', {
+          ...options, body: { project, machine: cpu.machine, zone: cpuZone }
+        }).then(res => res.rates).catch(() => null);
+        if (signal.aborted) return;
+        price.textContent = rates ? 'Estimasi GCP · US$' + vmCost(cpu, cpu.disk, rates).hourly.toFixed(3) + '/jam' :
+          'Harga CPU belum tersedia. Periksa kembali Cloud Billing API sebelum deploy.';
+      } catch (err) {
+        if (signal.aborted) return;
+        status.textContent = err.message;
+        alternative.append(button('Cari ulang GGUF', 'refresh', () => showCpuAlternative(signal), 'small'));
+      }
+    }
+
     async function checkCloud(enable = false) {
       checking?.abort();
+      alternative.hidden = true;
       check = null;
       reset();
       display();
@@ -240,7 +316,9 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       } catch (err) {
         if (!controller.signal.aborted) check = { error: err.message };
       }
-      if (!controller.signal.aborted) display();
+      if (controller.signal.aborted) return;
+      display();
+      if (needsCpuAlternative(current, check)) await showCpuAlternative(controller.signal);
     }
     function renderCheck(cost) {
       const result = el('div', { class: 'vm-check' });
@@ -301,6 +379,8 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       const gpu = current.gpu ? current.gpu + ' · ' + current.vram + ' GiB VRAM' : 'CPU';
       const runtime = data.format === 'GGUF' ? 'Ollama' : ['chat','vision','speech'].includes(data.task || 'chat') ? 'vLLM' : 'Transformers';
       plan.replaceChildren(
+        ...(original ? [group(el('small', {}, 'Model awal · ' + original.repo),
+          button('Kembali ke pilihan GPU', null, restoreGpu, 'small'))] : []),
         el('div', { class: 'section-head' }, el('strong', {}, (current === recommend(data, mode.value, region.value) ? 'Rekomendasi' : 'Pilihan Anda') + ' · ' + gpu),
           el('span', { class: 'pill' }, runtime)),
         el('p', {}, current.machine + ' · ' + current.cpu + ' vCPU · ' + current.ram + ' GiB RAM · ' + (valid ? size : current.disk) + ' GB disk'),
@@ -314,29 +394,31 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         renderCheck(cost),
         ...(valid ? [] : [el('p', { class: 'inline-error' }, 'Pilih disk ' + current.disk + '–200 GB.')]));
     }
-    function chooseMachine() {
+    function chooseMachine(preferred) {
       reset();
       current = data.options.find(c => c.machine === machine.value && inRegion(c, region.value));
-      zone.replaceChildren(...current.zones.map(z => opt(z, z)));
-      disk.min = disk.value = current.disk;
+      zone.replaceChildren(...current.zones.map(z => opt(z, z, z === preferred?.zone)));
+      disk.min = current.disk;
+      disk.value = preferred?.disk >= current.disk && preferred.disk <= 200 ? preferred.disk : current.disk;
       checkCloud();
     }
-    function chooseRegion() {
-      const pick = recommend(data, mode.value, region.value);
-      machine.replaceChildren(...choices(data, mode.value).filter(c => inRegion(c, region.value)).map(c =>
+    function chooseRegion(preferred) {
+      const available = choices(data, mode.value).filter(c => inRegion(c, region.value));
+      const pick = available.find(c => c.machine === preferred?.machine) || recommend(data, mode.value, region.value);
+      machine.replaceChildren(...available.map(c =>
         opt(c.machine, c.machine + ' · ' + (c.gpu || 'CPU') + ' · ' + c.ram + ' GiB RAM', c === pick)));
-      chooseMachine();
+      chooseMachine(preferred);
     }
-    function recommendRegion() {
+    function recommendRegion(previous) {
       reset();
       if (!data) return;
       const available = regions.filter(r => choices(data, mode.value).some(c => inRegion(c, r.id)));
       const preferred = recommend(data, mode.value);
-      const selected = available.find(r => inRegion(preferred, r.id));
+      const selected = available.find(r => r.id === previous?.region) || available.find(r => inRegion(preferred, r.id));
       region.replaceChildren(...available.map(r => opt(r.id, r.name + ' · ' + r.id, r === selected)));
-      chooseRegion();
+      chooseRegion(previous);
     }
-    function lookup(delay) {
+    function lookup(delay, previous, resolved) {
       cancel();
       reset();
       consent.disabled = true;
@@ -346,20 +428,22 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       advanced.hidden = true;
       region.replaceChildren();
       region.disabled = mode.disabled = true;
-      source = link.value.trim().replace(/\.gguf\?download=true$/, '.gguf') || preset.value;
+      const next = link.value.trim().replace(/\.gguf\?download=true$/, '.gguf') || preset.value;
+      if (source !== next && !resolved) original = null;
+      source = next;
       plan.textContent = source ? 'Menghitung kebutuhan model…' : 'Tempel link model atau pilih model dari daftar.';
       if (!source) return;
       pending = setTimeout(async () => {
         const controller = request = new AbortController();
         try {
-          const response = await api('/cloud/vm-plan', { method: 'POST', body: { model: source }, signal: controller.signal });
+          const response = resolved || await api('/cloud/vm-plan', { method: 'POST', body: { model: source }, signal: controller.signal });
           if (controller.signal.aborted) return;
           data = response;
           renderHub();
           for (const item of mode.options) item.disabled = !choices(data, item.value).length;
           if (mode.selectedOptions[0]?.disabled) mode.value = 'auto';
           region.disabled = mode.disabled = advanced.hidden = false;
-          recommendRegion();
+          recommendRegion(previous);
         } catch (err) {
           if (!controller.signal.aborted) plan.replaceChildren(el('p', { class: 'inline-error' }, err.message),
             button('Coba lagi', 'refresh', () => lookup(0), 'small'));
@@ -369,9 +453,9 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     link.oninput = () => { preset.value = ''; lookup(450); };
     link.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); lookup(0); } };
     preset.onchange = () => { link.value = ''; lookup(0); if (!preset.value) link.focus(); };
-    mode.onchange = recommendRegion;
-    region.onchange = chooseRegion;
-    machine.onchange = chooseMachine;
+    mode.onchange = () => recommendRegion({ region: region.value, zone: zone.value });
+    region.onchange = () => chooseRegion();
+    machine.onchange = () => chooseMachine();
     zone.onchange = () => checkCloud();
     disk.oninput = name.oninput = () => { reset(); display(); };
     consent.onchange = display;

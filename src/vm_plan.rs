@@ -5,6 +5,8 @@ use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod gguf;
+
 const GIB: f64 = 1073741824.0;
 pub const PRESETS: &[(&str, f64, u32)] = &[
     ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 0.50, 2),
@@ -397,12 +399,16 @@ pub async fn resolve(st: &Shared, source: &str) -> ApiResult<Plan> {
     }
     let (repo, file) = parse(source)?;
     let data = hf_hub::metadata(st, &repo, None).await?;
-    let mut plan = from_hub(&repo, file.as_deref(), &data)?;
+    let plan = from_hub(&repo, file.as_deref(), &data)?;
+    Ok(with_access(st, plan, &data).await)
+}
+
+async fn with_access(st: &Shared, mut plan: Plan, data: &Value) -> Plan {
     if !matches!(
         data.get("gated"),
         None | Some(Value::Null) | Some(Value::Bool(false))
     ) {
-        plan.access = Some(hf_hub::access(st, &repo, &plan.revision, &plan.file).await);
+        plan.access = Some(hf_hub::access(st, &plan.repo, &plan.revision, &plan.file).await);
         if plan.format == "GGUF" {
             // The original download and Ollama's imported copy coexist on disk.
             for choice in &mut plan.options {
@@ -410,7 +416,7 @@ pub async fn resolve(st: &Shared, source: &str) -> ApiResult<Plan> {
             }
         }
     }
-    Ok(plan)
+    plan
 }
 pub async fn plan(State(st): State<Shared>, Json(req): Json<Lookup>) -> ApiResult<Json<Plan>> {
     resolve(&st, &req.model).await.map(Json)

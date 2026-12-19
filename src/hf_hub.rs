@@ -183,6 +183,31 @@ pub async fn access(st: &Shared, repo: &str, revision: &str, weight: &str) -> Ac
     info
 }
 
+/// Search public conversions of one Hub model without sending a user's token.
+pub async fn quantizations(http: &Client, base: &str) -> ApiResult<Vec<Value>> {
+    let mut url = Url::parse(&format!("{HUB}/api/models")).unwrap();
+    url.query_pairs_mut()
+        .append_pair("filter", &format!("base_model:quantized:{base}"))
+        .append_pair("filter", "gguf")
+        .append_pair("sort", "downloads")
+        .append_pair("direction", "-1")
+        .append_pair("limit", "40");
+    let res = http
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| bad(NETWORK))?;
+    if !res.status().is_success() {
+        return Err(bad(format!(
+            "Pencarian GGUF gagal (HTTP {}). Coba lagi.",
+            res.status().as_u16()
+        )));
+    }
+    let data = limited(res, 2_000_000).await?;
+    serde_json::from_slice(&data).map_err(|_| bad("Hasil pencarian GGUF tidak valid."))
+}
+
 pub async fn metadata(st: &Shared, repo: &str, revision: Option<&str>) -> ApiResult<Value> {
     let suffix = revision
         .map(|r| format!("/revision/{r}"))
