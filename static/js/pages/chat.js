@@ -36,6 +36,18 @@ const pendingSaves = new Map();
 const draftPrefix = 'llm.dashboard.draft/';
 const draftImages = new Map();
 
+export function allowsChatImages(vm) {
+  return !vm || vm.task === 'vision' || vm.task === 'image-classification';
+}
+
+export function chatContent(text, attachments) {
+  if (!attachments.length) return text;
+  return [
+    ...(text ? [{ type: 'text', text }] : []),
+    ...attachments.map(f => ({ type: 'image_url', image_url: { url: f.data } }))
+  ];
+}
+
 export function discardChatDraft(id = '') {
   draftImages.delete(id);
   try {
@@ -153,7 +165,7 @@ export async function chatPage(view, ctx) {
   const providers = vm ? [] : await ctx.fetchProviders();
   const singleInput = ['classification', 'image-classification', 'embedding', 'seq2seq'].includes(vm?.task);
   const classifyImage = vm?.task === 'image-classification';
-  const allowImages = !singleInput || classifyImage;
+  const allowImages = allowsChatImages(vm);
   const existing = ctx.id ? await api('/conversations/' + idPath(ctx.id) + scope, { signal }) : null;
   if (signal.aborted) return;
   const fixed = vm && { provider_id: 'gcp-vm-' + vm.id, model: vm.model };
@@ -173,7 +185,7 @@ export async function chatPage(view, ctx) {
   const draftKey = () => ctx.draftPrefix + (doc.id || '');
   let controller,
     busy = false,
-    attachments = draftImages.get(draftKey()) || [],
+    attachments = allowImages ? draftImages.get(draftKey()) || [] : [],
     loadingImages = 0;
   const stage = el('div', { class: 'chat-transcript', role: 'region', 'aria-label': 'Isi percakapan', tabindex: '0' });
   const input = el('textarea', {
@@ -261,12 +273,13 @@ export async function chatPage(view, ctx) {
     }
   });
   document.addEventListener('paste', e => {
-    if (busy || !allowImages || e.defaultPrevented || document.querySelector('dialog[open]') ||
+    if (busy || e.defaultPrevented || document.querySelector('dialog[open]') ||
         (e.target !== input && e.target.closest?.('input,textarea,select,[contenteditable]'))) return;
     const { files, items } = e.clipboardData || {};
     const images = (files?.length ? Array.from(files) : Array.from(items || [], item => item.getAsFile()))
       .filter(f => f?.type.startsWith('image/'));
     if (!images.length) return;
+    if (!allowImages) return notify('Model VM ini tidak mendukung gambar.', true);
     e.preventDefault();
     input.focus({ preventScroll: true });
     addImages(images);
@@ -531,12 +544,7 @@ export async function chatPage(view, ctx) {
       return;
     }
     targetModel();
-    const content = attachments.length
-      ? [
-          ...(text ? [{ type: 'text', text }] : []),
-          ...attachments.map((f) => ({ type: 'image_url', image_url: { url: f.data } }))
-        ]
-      : text;
+    const content = chatContent(text, attachments);
     doc.messages.push({ role: 'user', content });
     if (!doc.id) doc.title = (text || 'Percakapan gambar').slice(0, 70);
     input.value = '';

@@ -261,7 +261,7 @@ async fn limited(mut res: Response, limit: usize) -> ApiResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn selected(name: &str, gguf: Option<&str>) -> bool {
+fn selected(name: &str, gguf: Option<&str>, projector: Option<&str>) -> bool {
     if name.is_empty()
         || name.len() > 200
         || name.contains("..")
@@ -272,7 +272,7 @@ fn selected(name: &str, gguf: Option<&str>) -> bool {
         return false;
     }
     match gguf {
-        Some(file) => name == file,
+        Some(file) => name == file || projector == Some(name),
         None => {
             (name.starts_with("model") && name.ends_with(".safetensors"))
                 || [".json", ".model", ".txt", ".jinja", ".tiktoken"]
@@ -283,7 +283,12 @@ fn selected(name: &str, gguf: Option<&str>) -> bool {
 }
 
 // This value is sent exactly once to the VM, never returned by an API or persisted.
-pub async fn manifest(st: &Shared, model: &str, revision: &str) -> ApiResult<Value> {
+pub async fn manifest(
+    st: &Shared,
+    model: &str,
+    revision: &str,
+    projector: Option<&str>,
+) -> ApiResult<Value> {
     let (repo, gguf) = match model.strip_prefix("hf.co/").and_then(|v| v.split_once(':')) {
         Some((repo, file)) => (repo, Some(file)),
         None => (model, None),
@@ -293,7 +298,16 @@ pub async fn manifest(st: &Shared, model: &str, revision: &str) -> ApiResult<Val
         return Err(bad(DENIED));
     }
     let data = metadata(st, repo, Some(revision)).await?;
-    build_manifest(&st.http, HUB, &key, repo, revision, gguf, &data).await
+    build_manifest(
+        &st.http,
+        HUB,
+        &key,
+        repo,
+        revision,
+        (gguf, projector),
+        &data,
+    )
+    .await
 }
 
 async fn build_manifest(
@@ -302,21 +316,39 @@ async fn build_manifest(
     key: &str,
     repo: &str,
     revision: &str,
-    gguf: Option<&str>,
+    (gguf, projector): (Option<&str>, Option<&str>),
     data: &Value,
 ) -> ApiResult<Value> {
     if data["sha"] != revision || data["private"] == true {
         return Err(bad("Revisi model tidak tersedia."));
     }
+    if gguf.is_some_and(|name| !crate::vm_plan::valid_gguf(name))
+        || projector.is_some_and(|name| gguf.is_none() || !crate::vm_plan::valid_projector(name))
+    {
+        return Err(bad("Nama file GGUF atau proyektor gambar tidak valid."));
+    }
+    let siblings = data["siblings"]
+        .as_array()
+        .ok_or_else(|| bad("Daftar file model kosong."))?;
+    // Verify the exact pair before obtaining any signed download links.
+    for required in [gguf, projector].into_iter().flatten() {
+        if siblings
+            .iter()
+            .filter(|item| item["rfilename"] == required)
+            .count()
+            != 1
+        {
+            return Err(bad(
+                "Periksa revisi model. File GGUF atau proyektor gambar hilang atau tercantum lebih dari sekali.",
+            ));
+        }
+    }
     let mut files = Vec::new();
     let mut remaining = 32 * 1024 * 1024usize;
     let mut has_weights = false;
-    for item in data["siblings"]
-        .as_array()
-        .ok_or_else(|| bad("Daftar file model kosong."))?
-    {
+    for item in siblings {
         let name = item["rfilename"].as_str().unwrap_or_default();
-        if !selected(name, gguf) {
+        if !selected(name, gguf, projector) {
             continue;
         }
         if files.len() >= 128 {
@@ -324,6 +356,7 @@ async fn build_manifest(
         }
         let size = item["size"]
             .as_u64()
+            .filter(|&size| gguf.is_none() || size > 0)
             .ok_or_else(|| bad("Ukuran file model tidak tersedia."))?;
         let weight = gguf.is_some() || name.ends_with(".safetensors");
         has_weights |= weight;
@@ -361,8 +394,7 @@ mod tests {
     use axum::{Router, http::HeaderMap, response::Redirect, routing::get};
     const KEY: &str = "hf_only_for_testing";
 
-    #[tokio::test]
-    async fn gated_files_are_scoped_to_one_revision_without_bearer_forwarding() {
+    async fn test_hub() -> (Client, String, tokio::task::JoinHandle<()>) {
         let app = Router::new()
             .route(
                 "/api/whoami-v2",
@@ -372,7 +404,7 @@ mod tests {
                 }),
             )
             .route(
-                "/org/model/resolve/pin/model.safetensors",
+                "/org/model/resolve/pin/{file}",
                 get(|h: HeaderMap| async move {
                     assert_eq!(h["authorization"], format!("Bearer {KEY}"));
                     Redirect::temporary("https://us.aws.cdn.hf.co/test?signature=temporary")
@@ -404,6 +436,70 @@ mod tests {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
+        (http, hub, task)
+    }
+
+    #[tokio::test]
+    async fn gated_gguf_requires_the_exact_weight_and_optional_projector() {
+        let (http, hub, task) = test_hub().await;
+        let weight = "gemma-4-E4B-it-Q4_K_M.gguf";
+        let projector = "mmproj-F16.gguf";
+        let pair = (Some(weight), Some(projector));
+        let mut data = json!({"sha":"pin","siblings":[
+            {"rfilename":weight,"size":4977171584u64},
+            {"rfilename":"mmproj-BF16.gguf","size":991552320},
+            {"rfilename":projector,"size":990372672,"lfs":{"sha256":"digest"}},
+            {"rfilename":"model-Q8.gguf","size":42},
+            {"rfilename":"config.json","size":2},
+            {"rfilename":"../mmproj-F16.gguf","size":1}
+        ]});
+        let files = build_manifest(&http, &hub, KEY, "org/model", "pin", pair, &data)
+            .await
+            .unwrap();
+        assert_eq!(files["files"].as_array().unwrap().len(), 2);
+        assert_eq!(files["files"][0]["name"], weight);
+        assert_eq!(files["files"][1]["name"], projector);
+        assert_eq!(files["files"][1]["sha256"], "digest");
+        assert!(!files.to_string().contains(KEY));
+
+        let text = build_manifest(
+            &http,
+            &hub,
+            KEY,
+            "org/model",
+            "pin",
+            (Some(weight), None),
+            &data,
+        )
+        .await
+        .unwrap();
+        assert_eq!(text["files"].as_array().unwrap().len(), 1);
+        assert_eq!(text["files"][0], files["files"][0]);
+        for invalid in [
+            (None, Some(projector)),
+            (Some("missing.gguf"), Some(projector)),
+            (Some(weight), Some("mmproj-F32.gguf")),
+            (Some(weight), Some("../mmproj-F16.gguf")),
+            (Some(weight), Some("model-Q8.gguf")),
+        ] {
+            assert!(
+                build_manifest(&http, &hub, KEY, "org/model", "pin", invalid, &data)
+                    .await
+                    .is_err()
+            );
+        }
+        data["siblings"][1]["rfilename"] = json!(projector);
+        assert!(
+            build_manifest(&http, &hub, KEY, "org/model", "pin", pair, &data)
+                .await
+                .is_err()
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn gated_files_are_scoped_to_one_revision_without_bearer_forwarding() {
+        let (http, hub, task) = test_hub().await;
         assert_eq!(whoami(&http, &hub, KEY).await.unwrap(), "test-user");
         assert!(whoami(&http, &hub, "bad").await.is_err());
         for path in ["gated", "bad"] {
@@ -427,7 +523,7 @@ mod tests {
             {"rfilename":"model.safetensors","size":12000000000u64},
             {"rfilename":"config.json","size":2},{"rfilename":"bad.py","size":1},
             {"rfilename":"../other.json","size":1},{"rfilename":"original/params.json","size":1}]});
-        let value = build_manifest(&http, &hub, KEY, "org/model", "pin", None, &data)
+        let value = build_manifest(&http, &hub, KEY, "org/model", "pin", (None, None), &data)
             .await
             .unwrap();
         assert_eq!(value["files"].as_array().unwrap().len(), 2);
@@ -435,11 +531,11 @@ mod tests {
         assert!(value["files"][0]["url"].is_string());
         assert!(!value.to_string().contains(KEY));
         assert!(
-            build_manifest(&http, &hub, KEY, "org/model", "other", None, &data)
+            build_manifest(&http, &hub, KEY, "org/model", "other", (None, None), &data)
                 .await
                 .is_err()
         );
-        assert!(!selected("other.gguf", Some("model.gguf")));
+        assert!(!selected("other.gguf", Some("model.gguf"), None));
         task.abort();
     }
 }

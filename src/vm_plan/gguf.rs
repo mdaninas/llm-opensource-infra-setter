@@ -94,7 +94,7 @@ pub async fn alternative(
             }
         })
         .buffered(3);
-    let mut gated = None;
+    let mut fallback = None;
     let mut failed = false;
     while let Some((repo, result)) = lookups.next().await {
         let Ok(Ok(data)) = result else {
@@ -105,14 +105,19 @@ pub async fn alternative(
             continue;
         };
         let plan = with_access(&st, plan, &data).await;
-        if plan.access.as_ref().is_none_or(|a| a.allowed) {
+        let allowed = plan.access.as_ref().is_none_or(|a| a.allowed);
+        let preserves_task = source.task == plan.task;
+        if allowed && preserves_task {
             return Ok(Json(plan));
         }
-        if gated.is_none() {
-            gated = Some(plan);
+        // For vision sources, look past text-only conversions even when a more
+        // popular one is listed first. Keep an accessible fallback if needed.
+        let rank = (allowed, preserves_task);
+        if fallback.as_ref().is_none_or(|(best, _)| rank > *best) {
+            fallback = Some((rank, plan));
         }
     }
-    if let Some(plan) = gated {
+    if let Some((_, plan)) = fallback {
         return Ok(Json(plan));
     }
     Err(bad(if failed {

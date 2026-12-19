@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 umask 022
 model='@MODEL@'
+projector='@PROJECTOR@'
 image='@IMAGE@'
 gpu='@GPU@'
 revision='@REVISION@'
@@ -111,6 +112,55 @@ RECEIVE
     fi
     touch "$weights/.complete"
   fi
+fi
+if [[ -n "$projector" ]]; then
+  # Use the exact same Hub revision for both components, including after a restart.
+  weights=/var/lib/llmd-weights
+  repo=${model#hf.co/}
+  repo=${repo%:*}
+  file=${model##*:}
+  stage=downloading
+  report "$stage"
+  if [[ "$gated" != yes ]]; then
+    mkdir -p "$weights"
+    for name in "$file" "$projector"; do
+      if [[ ! -s "$weights/$name" ]]; then
+        curl -fsSL --proto '=https' --retry 3 --max-time 1800 \
+          "https://huggingface.co/$repo/resolve/$revision/$name" -o "$weights/.partial"
+        mv "$weights/.partial" "$weights/$name"
+      fi
+    done
+  fi
+  # Official ggml-org/llama.cpp b13449, Linux amd64 server and server-cuda.
+  server=ghcr.io/ggml-org/llama.cpp@sha256:cfef440273086f0ee90eb12760ec5759036e43e8e34288ad7479e94f13127ca6
+  offload=(-ngl 0 --no-mmproj-offload)
+  if [[ "$gpu" == yes ]]; then
+    server=ghcr.io/ggml-org/llama.cpp@sha256:f83e5a430fc944dd42be13c20f8e9789e99e701e977abbf90da45d68da7d6e32
+    offload=(-ngl 999)
+  fi
+  if ! docker container inspect llmd >/dev/null 2>&1; then
+    docker run -d --name llmd --restart unless-stopped --network host "${device[@]}" \
+      --health-cmd='curl -fsS http://127.0.0.1:11434/health' \
+      -v "$weights:/weights:ro" \
+      "$server" -m "/weights/$file" --mmproj "/weights/$projector" "${offload[@]}" \
+      --alias "$model" --host 127.0.0.1 --port 11434 --jinja --parallel 1 --ctx-size 4096 --no-webui --offline
+  else
+    docker start llmd
+  fi
+  stage=starting
+  report "$stage"
+  for i in {1..120}; do
+    if curl -fsS --max-time 5 http://127.0.0.1:11434/health >/dev/null; then
+      stage=vision
+      python3 - "$model" <<'VISION'
+@VISION_PROBE@
+VISION
+      report ready
+      exit 0
+    fi
+    sleep 5
+  done
+  false
 fi
 if [[ "$model" != hf.co/* ]]; then
   # Only pinned Safetensors. The inference container runs offline and

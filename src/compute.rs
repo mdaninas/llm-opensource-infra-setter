@@ -73,6 +73,15 @@ fn schema(db: &db::Db) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if db
+        .query_one(
+            "SELECT 1 FROM pragma_table_info('vm_models') WHERE name='projector'",
+            [],
+        )?
+        .is_none()
+    {
+        db.exec("ALTER TABLE vm_models ADD COLUMN projector TEXT", [])?;
+    }
     // Older databases registered every ready VM as a chat provider.
     db.exec("DROP TRIGGER IF EXISTS vm_provider", [])?;
     db.exec("CREATE TRIGGER IF NOT EXISTS vm_chat_provider AFTER UPDATE OF status ON vm_models
@@ -143,6 +152,7 @@ pub struct Create {
     machine: String,
     #[serde(default)]
     revision: String,
+    task: Option<String>,
     confirm: bool,
 }
 fn validate(input: &Create, plan: &vm_plan::Plan) -> ApiResult<String> {
@@ -161,9 +171,9 @@ fn validate(input: &Create, plan: &vm_plan::Plan) -> ApiResult<String> {
     {
         return Err(bad("Project atau nama VM tidak valid."));
     }
-    if input.revision != plan.revision {
+    if input.revision != plan.revision || input.task.as_deref().is_some_and(|t| t != plan.task) {
         return Err(bad(
-            "Revisi berubah. Baca ulang model untuk memperbarui estimasi.",
+            "Revisi atau dukungan model berubah. Baca ulang model untuk memperbarui estimasi.",
         ));
     }
     let machine = if input.machine.is_empty() {
@@ -188,8 +198,8 @@ fn enqueue(db: &db::Db, input: &Create, account: &str, plan: &vm_plan::Plan) -> 
     let machine = validate(input, plan)?;
     let id = db::new_id();
     let count = db.exec(
-        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at,revision,gated,task)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
+        "INSERT INTO vm_models(id,project,account,name,zone,machine,disk,model,secret,created_at,revision,gated,task,projector)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,zone,name) DO NOTHING",
         params![
             id,
             input.project,
@@ -200,7 +210,7 @@ fn enqueue(db: &db::Db, input: &Create, account: &str, plan: &vm_plan::Plan) -> 
             input.disk,
             plan.model,
             hex::encode(rand::random::<[u8; 32]>()),
-            db::now(), plan.revision, plan.access.is_some(),plan.task
+            db::now(), plan.revision, plan.access.is_some(), plan.task, plan.projector
         ],
     )?;
     if count == 0 {
@@ -412,6 +422,8 @@ fn gpu(row: &Value) -> bool {
 }
 fn startup(row: &Value) -> String {
     include_str!("vm-startup.sh")
+        .replace("@PROJECTOR@", s(row, "projector"))
+        .replace("@VISION_PROBE@", include_str!("vm-vision.py"))
         .replace("@TASK@", s(row, "task"))
         .replace("@TRANSFORMERS@", include_str!("vm-transformers.py"))
         .replace("@GATED@", if row["gated"] == 1 { "yes" } else { "no" })
@@ -744,7 +756,13 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
         if row["gated"] == 1 {
             // Verify the pinned files before incurring charges, including after a retry.
             // Generate fresh signed links only when the receiver is ready.
-            crate::hf_hub::manifest(st, s(row, "model"), s(row, "revision")).await?;
+            crate::hf_hub::manifest(
+                st,
+                s(row, "model"),
+                s(row, "revision"),
+                row["projector"].as_str(),
+            )
+            .await?;
         }
         if db.exec(
             "UPDATE vm_models SET touched=1 WHERE id=? AND rev=?",
@@ -867,7 +885,13 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
                 5.0,
             )?;
             let port = forward(st, row).await?;
-            let manifest = crate::hf_hub::manifest(st, s(row, "model"), s(row, "revision")).await?;
+            let manifest = crate::hf_hub::manifest(
+                st,
+                s(row, "model"),
+                s(row, "revision"),
+                row["projector"].as_str(),
+            )
+            .await?;
             if lookup(db, id)?["rev"] != row["rev"] {
                 return Ok(());
             }
@@ -939,6 +963,9 @@ async fn step(st: &Shared, row: &Value) -> ApiResult<()> {
         )),
         "failed-starting" => Err(bad(
             "Model gagal dimuat. Periksa kompatibilitas runtime serta kapasitas RAM dan VRAM.",
+        )),
+        "failed-vision" => Err(bad(
+            "Uji gambar gagal. Periksa kecocokan model GGUF dan proyektor mmproj serta kapasitas RAM VM.",
         )),
         _ => progress(
             db,
@@ -1014,6 +1041,7 @@ mod tests {
             model: MODELS[0].0.into(),
             machine: String::new(),
             revision: String::new(),
+            task: None,
             confirm: true,
         }
     }
@@ -1100,6 +1128,36 @@ mod tests {
                     .is_none_or(|plan| validate(&invalid, &plan).is_err())
             );
         }
+    }
+    #[test]
+    fn vision_deployment_keeps_its_projector_and_checks_the_image_path() {
+        let (db, old) = fixture();
+        assert!(old["projector"].is_null());
+        let mut plan = vm_plan::preset(MODELS[0].0).unwrap();
+        plan.model = "hf.co/owner/example-GGUF:example-Q4_K_M.gguf".into();
+        plan.revision = "b".repeat(40);
+        plan.task = "vision";
+        plan.projector = Some("mmproj-F16.gguf".into());
+        let mut request = input();
+        request.name = "vision-test".into();
+        request.revision = plan.revision.clone();
+        request.task = Some("chat".into());
+        assert!(validate(&request, &plan).is_err());
+        request.task = Some("vision".into());
+        let public = enqueue(&db, &request, "dev@example.com", &plan).unwrap();
+        assert_eq!(public["task"], "vision");
+        let row = lookup(&db, s(&public, "id")).unwrap();
+        let script = startup(&row);
+        assert!(script.contains("projector='mmproj-F16.gguf'"));
+        assert!(script.contains("model='hf.co/owner/example-GGUF:example-Q4_K_M.gguf'"));
+        assert!(script.contains("gpu='no'") && script.contains("-ngl 0 --no-mmproj-offload"));
+        assert!(script.contains("$repo/resolve/$revision/$name"));
+        assert!(script.contains("--mmproj \"/weights/$projector\""));
+        assert!(script.contains("--alias \"$model\" --host 127.0.0.1 --port 11434"));
+        assert!(
+            script.find("Image inference failed").unwrap() < script.find("report ready").unwrap()
+        );
+        assert!(!script.contains("@VISION_PROBE@") && !script.contains("@PROJECTOR@"));
     }
     #[test]
     fn startup_and_identity_are_scoped_to_the_deployment() {

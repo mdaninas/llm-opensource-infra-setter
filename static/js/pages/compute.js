@@ -34,6 +34,17 @@ export function needsCpuAlternative(machine, check) {
   return !!machine?.gpu && !check?.quota_error && check?.quota?.remaining === 0;
 }
 
+export function modelRuntime(plan) {
+  if (plan.format === 'GGUF') return plan.task === 'vision' ? 'llama.cpp' : 'Ollama';
+  return ['chat', 'vision', 'speech'].includes(plan.task || 'chat') ? 'vLLM' : 'Transformers';
+}
+
+function ggufChatInfo(plan) {
+  if (plan.task !== 'vision') return 'GGUF ini hanya menerima teks.';
+  const projector = plan.projector ? 'Proyektor gambar · ' + plan.projector + ' · ' : '';
+  return projector + 'Tempel gambar di chat dengan Ctrl+V.';
+}
+
 export function vmCost(machine, disk, rates) {
   // Offline rates are only used for a local preview without a Cloud Shell project.
   const diskMonth = disk * (rates ? rates.disk : (inRegion(machine, 'us-central1') ? 0.10 : 0.14));
@@ -105,6 +116,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         el('span', { class: 'pill' + (row.status === 'ready' ? ' live' : '') }, stages[row.status] || row.status)),
       el('p', { class: 'cloud-where' }, row.project, ' · ', row.zone, ' · ', row.machine, ' · ', row.disk + ' GB'),
       el('p', {}, row.model),
+      row.task === 'vision' ? el('small', {}, 'Chat multimodal · Teks dan gambar') : null,
       step >= 0 && step < steps.length - 1 ? el('progress', { max: steps.length, value: step + 1, 'aria-label': stages[row.status] }) : null,
       row.message ? el('p', { class: row.status === 'failed' ? 'inline-error' : 'muted' }, row.message) : null,
       row.status === 'failed' && row.provisioned ? el('p', { class: 'muted' },
@@ -276,10 +288,12 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         const price = el('small', {}, 'Memeriksa harga CPU di GCP…');
         status.replaceWith(
           el('p', {}, httpLink('https://huggingface.co/' + gguf.repo, gguf.repo), ' · ', gguf.file),
+          el('p', {}, modelRuntime(gguf), ' · ', gguf.task === 'vision' ? 'Chat multimodal · 4.096 token' : 'Chat teks · 2.048 token'),
+          el('small', {}, ggufChatInfo(gguf)),
           el('p', {}, cpu.machine + ' · ' + cpu.cpu + ' vCPU · ' + cpu.ram + ' GiB RAM · ' + cpu.disk + ' GB disk'),
-          el('small', {}, cpuZone + ' · Bobot ≈ ' + gguf.weights.toFixed(2) + ' GiB · RAM minimum ≈ ' + gguf.ram + ' GiB'),
+          el('small', {}, cpuZone + ' · Bobot total ≈ ' + gguf.weights.toFixed(2) + ' GiB · RAM minimum ≈ ' + gguf.ram + ' GiB'),
           price,
-          el('small', {}, 'Ollama di CPU hanya mendukung chat teks di dashboard ini. Respons bisa lebih lambat.'),
+          el('small', {}, 'Respons di CPU bisa lebih lambat.'),
           ...(gguf.access && !gguf.access.allowed ? [el('p', {}, 'Versi ini memerlukan izin Hugging Face sebelum deploy.')] : []),
           button('Gunakan GGUF di CPU', 'server', () => useCpu(gguf, cpu, cpuZone), 'primary small')
         );
@@ -377,7 +391,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
       consent.disabled = saving || !readyToDeploy(current, check, data.access);
       submit.disabled = !project || consent.disabled || !consent.checked || !valid;
       const gpu = current.gpu ? current.gpu + ' · ' + current.vram + ' GiB VRAM' : 'CPU';
-      const runtime = data.format === 'GGUF' ? 'Ollama' : ['chat','vision','speech'].includes(data.task || 'chat') ? 'vLLM' : 'Transformers';
+      const runtime = modelRuntime(data);
       plan.replaceChildren(
         ...(original ? [group(el('small', {}, 'Model awal · ' + original.repo),
           button('Kembali ke pilihan GPU', null, restoreGpu, 'small'))] : []),
@@ -386,11 +400,11 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         el('p', {}, current.machine + ' · ' + current.cpu + ' vCPU · ' + current.ram + ' GiB RAM · ' + (valid ? size : current.disk) + ' GB disk'),
         el('p', {}, zone.value, ' · ', httpLink('https://huggingface.co/' + data.repo, data.repo)),
         el('p', {}, [tasks[data.task || 'chat'], data.architecture || data.pipeline].filter(Boolean).join(' · ')),
-        el('p', {}, data.format + ' · Bobot ≈ ' + data.weights.toFixed(2) + ' GiB · Kebutuhan ≈ ' +
+        el('p', {}, data.format + ' · Bobot total ≈ ' + data.weights.toFixed(2) + ' GiB · Kebutuhan ≈ ' +
           (current.gpu ? data.vram + ' GiB VRAM' : data.ram + ' GiB RAM') +
           (data.task === 'speech' ? ' · Dikte melalui mikrofon' : data.task === 'vision' ? ' · 4.096 token' :
             runtime === 'Transformers' ? ' · Satu masukan per permintaan' : ' · 2.048 token')),
-        ...(data.format === 'GGUF' ? [el('p', {}, data.file)] : []),
+        ...(data.format === 'GGUF' ? [el('p', {}, data.file), el('small', {}, ggufChatInfo(data))] : []),
         renderCheck(cost),
         ...(valid ? [] : [el('p', { class: 'inline-error' }, 'Pilih disk ' + current.disk + '–200 GB.')]));
     }
@@ -463,7 +477,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
     form.onsubmit = async event => {
       event.preventDefault();
       if (!project || !current || submit.disabled || !form.reportValidity() || saving) return;
-      const body = { project, name: name.value, model: source, revision: data.revision, zone: zone.value,
+      const body = { project, name: name.value, model: source, revision: data.revision, task: data.task, zone: zone.value,
         cpu: current.cpu, machine: current.machine, disk: disk.valueAsNumber, confirm: consent.checked };
       saving = true;
       const controls = [...form.elements].filter(c => !c.disabled);

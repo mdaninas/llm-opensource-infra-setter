@@ -40,6 +40,7 @@ pub struct Plan {
     pub revision: String,
     pub access: Option<hf_hub::Access>,
     pub task: &'static str,
+    pub projector: Option<String>,
     architecture: String,
     pipeline: String,
     format: &'static str,
@@ -147,13 +148,23 @@ pub fn machine(machine: &str, zone: &str) -> ApiResult<Choice> {
 }
 
 impl Plan {
-    fn build(repo: &str, revision: &str, file: &str, weights: f64, gguf: bool) -> ApiResult<Self> {
+    fn build(
+        repo: &str,
+        revision: &str,
+        file: &str,
+        weights: f64,
+        gguf: bool,
+        projector: Option<&str>,
+    ) -> ApiResult<Self> {
         if !weights.is_finite() || weights <= 0.0 || weights > 64.0 {
             return Err(bad(
                 "Bobot terlalu besar atau tidak diketahui. Coba versi GGUF yang lebih kecil.",
             ));
         }
-        let vram = if gguf {
+        let vram = if projector.is_some() {
+            // Budget for the image encoder workspace and the 4096-token context.
+            weights * 1.15 + 3.5
+        } else if gguf {
             weights * 1.15 + 1.5
         } else {
             weights * 1.12 + 3.0
@@ -175,7 +186,12 @@ impl Plan {
             repo: repo.into(),
             revision: revision.into(),
             access: None,
-            task: "chat",
+            task: if projector.is_some() {
+                "vision"
+            } else {
+                "chat"
+            },
+            projector: projector.map(str::to_owned),
             architecture: String::new(),
             pipeline: String::new(),
             file: file.into(),
@@ -220,11 +236,14 @@ fn parse(source: &str) -> ApiResult<(String, Option<String>)> {
     Ok((format!("{owner}/{name}"), file))
 }
 
-fn valid_gguf(file: &str) -> bool {
+pub(crate) fn valid_gguf(file: &str) -> bool {
+    safe_gguf(file) && !file.to_ascii_lowercase().contains("mmproj")
+}
+
+fn safe_gguf(file: &str) -> bool {
     let lower = file.to_ascii_lowercase();
     lower.ends_with(".gguf")
         && !lower.contains("-of-")
-        && !lower.contains("mmproj")
         && !lower.contains("imatrix")
         && !lower.split(['-', '_', '.']).any(|part| {
             matches!(
@@ -245,6 +264,64 @@ fn valid_gguf(file: &str) -> bool {
         && file
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+pub(crate) fn valid_projector(file: &str) -> bool {
+    let name = file.to_ascii_lowercase();
+    name.starts_with("mmproj")
+        && matches!(name.as_bytes().get(6), Some(b'-' | b'_' | b'.'))
+        && file.len() <= 128
+        && !name.contains("audio")
+        && safe_gguf(file)
+}
+
+// Only consider projectors alongside the selected weight in the same snapshot.
+// Avoid matching audio-only encoders or treating an unrelated GGUF as a projector.
+fn vision_projector<'a>(data: &'a Value, weight: &str) -> Option<(&'a str, u64)> {
+    let vision = detect_task(data).ok() == Some("vision")
+        || data["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|t| t == "image-text-to-text"));
+    if !vision
+        && data["pipeline_tag"]
+            .as_str()
+            .is_some_and(|t| !matches!(t, "" | "text-generation"))
+    {
+        return None;
+    }
+    let weight = weight.to_ascii_lowercase();
+    data["siblings"]
+        .as_array()?
+        .iter()
+        .filter_map(|v| Some((v["rfilename"].as_str()?, v["size"].as_u64()?)))
+        .filter(|(name, size)| *size > 0 && valid_projector(name))
+        .filter(|(name, _)| {
+            // Some conversions (e.g. SmolVLM) omit pipeline_tag. In that case
+            // require the projector to name the same model as the weight.
+            let lower = name.to_ascii_lowercase();
+            let stem = lower[6..lower.len() - 5].trim_matches(['-', '_', '.']);
+            let precision = |s: &str| {
+                matches!(s, "f16" | "bf16" | "f32" | "fp16" | "fp32")
+                    || s.starts_with('q') && s.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            };
+            let model = stem
+                .rsplit_once(['-', '.'])
+                .filter(|(_, p)| precision(p))
+                .map_or(stem, |(id, _)| id);
+            (vision && (stem.is_empty() || precision(stem)))
+                || (!model.is_empty()
+                    && weight
+                        .strip_prefix(model)
+                        .is_some_and(|rest| rest.starts_with(['-', '_', '.'])))
+        })
+        .min_by_key(|(name, size)| {
+            let lower = name.to_ascii_lowercase();
+            let precision = ["f16", "bf16", "f32", "q8", "q4"]
+                .iter()
+                .position(|p| lower.split(['-', '_', '.']).any(|part| part == *p))
+                .unwrap_or(5);
+            (precision, *size)
+        })
 }
 
 // Hub tags describe the advertised task. They can be absent or broader than
@@ -356,7 +433,16 @@ fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
             )
         });
     if let Some((name, size)) = best {
-        return Plan::build(repo, rev, name, size as f64 / GIB, true);
+        let (projector, extra) =
+            vision_projector(data, name).map_or((None, 0), |(p, bytes)| (Some(p), bytes));
+        return Plan::build(
+            repo,
+            rev,
+            name,
+            size.saturating_add(extra) as f64 / GIB,
+            true,
+            projector,
+        );
     }
     if file.is_some() {
         return Err(bad("File GGUF tunggal tidak ditemukan di main."));
@@ -380,7 +466,7 @@ fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
             "Tidak ada bobot Safetensors standar atau GGUF tunggal. File GGUF terpisah belum didukung.",
         ));
     }
-    let mut plan = Plan::build(repo, rev, first, total as f64 / GIB, false)?;
+    let mut plan = Plan::build(repo, rev, first, total as f64 / GIB, false, None)?;
     plan.task = task;
     plan.architecture = data["config"]["architectures"][0]
         .as_str()
@@ -391,7 +477,7 @@ fn from_hub(repo: &str, file: Option<&str>, data: &Value) -> ApiResult<Plan> {
 }
 pub fn preset(source: &str) -> Option<Plan> {
     let &(repo, params, _) = PRESETS.iter().find(|m| m.0 == source)?;
-    Plan::build(repo, "", "Q4_K_M", params * 0.6e9 / GIB, true).ok()
+    Plan::build(repo, "", "Q4_K_M", params * 0.6e9 / GIB, true, None).ok()
 }
 pub async fn resolve(st: &Shared, source: &str) -> ApiResult<Plan> {
     if let Some(p) = preset(source) {
@@ -409,7 +495,7 @@ async fn with_access(st: &Shared, mut plan: Plan, data: &Value) -> Plan {
         None | Some(Value::Null) | Some(Value::Bool(false))
     ) {
         plan.access = Some(hf_hub::access(st, &plan.repo, &plan.revision, &plan.file).await);
-        if plan.format == "GGUF" {
+        if plan.format == "GGUF" && plan.projector.is_none() {
             // The original download and Ollama's imported copy coexist on disk.
             for choice in &mut plan.options {
                 choice.disk += (plan.weights.ceil() as u32).div_ceil(10) * 10;
@@ -471,6 +557,58 @@ mod tests {
         );
         data["private"] = json!(true);
         assert!(from_hub("demo/test", None, &data).is_err());
+    }
+    #[test]
+    fn vision_gguf_pairs_the_weight_with_one_projector_and_budgets_both() {
+        let mut data = json!({"sha":"a".repeat(40), "pipeline_tag":"image-text-to-text","siblings":[
+            {"rfilename":"gemma-4-E4B-it-Q4_K_M.gguf","size":4977171584u64},
+            {"rfilename":"mmproj-BF16.gguf","size":991552320},
+            {"rfilename":"mmproj-F16.gguf","size":990372672},
+            {"rfilename":"mmproj-F32.gguf","size":1912464192},
+            {"rfilename":"mmproj-wrong-model-F16.gguf","size":6000}
+        ]});
+        let repo = "unsloth/gemma-4-E4B-it-GGUF";
+        let plan = from_hub(repo, None, &data).unwrap();
+        assert_eq!(plan.task, "vision");
+        assert_eq!(plan.projector.as_deref(), Some("mmproj-F16.gguf"));
+        assert_eq!(plan.weights * GIB, 5967544256.0);
+        assert!(
+            plan.options
+                .iter()
+                .any(|c| c.machine == "e2-standard-8" && c.disk == 40)
+        );
+        assert!(plan.options.iter().all(|c| c.ram >= plan.ram && c.ram > 8));
+        let explicit = from_hub(repo, Some(&plan.file), &data).unwrap();
+        assert_eq!(explicit.projector, plan.projector);
+        data["siblings"].as_array_mut().unwrap().truncate(1);
+        assert_eq!(from_hub(repo, None, &data).unwrap().task, "chat");
+        for bad in [
+            "mmproj-../x.gguf",
+            "mmproj-00001-of-00002.gguf",
+            "mmproj-audio.gguf",
+            "mmproj-';.gguf",
+            "mmproj/vision.gguf",
+            "other.gguf",
+        ] {
+            assert!(!valid_projector(bad));
+        }
+    }
+
+    #[test]
+    fn untagged_gguf_requires_a_matching_named_projector() {
+        let mut data = json!({"sha":"b".repeat(40),"siblings":[
+            {"rfilename":"SmolVLM-256M-Instruct-Q8_0.gguf","size":175054528},
+            {"rfilename":"mmproj-SmolVLM-256M-Instruct-f16.gguf","size":190031616},
+            {"rfilename":"mmproj.gguf","size":1000}
+        ]});
+        let plan = from_hub("org/smol", None, &data).unwrap();
+        assert_eq!(plan.task, "vision");
+        assert_eq!(
+            plan.projector.as_deref(),
+            Some("mmproj-SmolVLM-256M-Instruct-f16.gguf")
+        );
+        data["siblings"][1]["rfilename"] = json!("mmproj-SmolVLM-500M-Instruct-f16.gguf");
+        assert_eq!(from_hub("org/smol", None, &data).unwrap().task, "chat");
     }
     #[test]
     fn selects_runtime_from_architecture_and_task() {

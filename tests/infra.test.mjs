@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { insertSpeech, wav } from '../static/js/speech.js';
-import { recommend, vmCost, readyToDeploy, needsCpuAlternative } from '../static/js/pages/compute.js';
+import { allowsChatImages, chatContent } from '../static/js/pages/chat.js';
+import { recommend, vmCost, readyToDeploy, needsCpuAlternative, modelRuntime } from '../static/js/pages/compute.js';
 import { canRequestBoth, quotaReason, quotaWarning, requestTarget, syncRequest } from '../static/js/pages/gpu-quota.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
@@ -59,6 +60,24 @@ test('GGUF CPU plans scale cores with weight size and retain compatible regional
     assert.deepEqual(pick.zones, [region + '-a']);
   }
   assert.equal(recommend({format:'GGUF', weights:4, options}, 'cpu', 'other'), undefined);
+});
+test('GGUF vision uses llama.cpp and only image-capable VM tasks accept attachments', () => {
+  const vision = { format: 'GGUF', task: 'vision', projector: 'mmproj-F16.gguf' };
+  assert.equal(modelRuntime(vision), 'llama.cpp');
+  assert.equal(modelRuntime({ format: 'GGUF', task: 'chat' }), 'Ollama');
+  assert.equal(modelRuntime({ format: 'Safetensors', task: 'vision' }), 'vLLM');
+  assert.ok(allowsChatImages(vision));
+  assert.ok(allowsChatImages({ task: 'image-classification' }));
+  assert.ok(allowsChatImages(null)); // External providers use their own model picker.
+  for (const task of ['chat', 'embedding', 'seq2seq', 'classification', 'speech', undefined])
+    assert.equal(allowsChatImages({ task }), false);
+});
+test('chat sends pasted images as inline OpenAI image parts with or without a prompt', () => {
+  const image = { name: 'screenshot.png', data: 'data:image/png;base64,iVBORw0KGgo=' };
+  const part = { type: 'image_url', image_url: { url: image.data } };
+  assert.deepEqual(chatContent('Baca teksnya', [image]), [{ type: 'text', text: 'Baca teksnya' }, part]);
+  assert.deepEqual(chatContent('', [image]), [part]);
+  assert.equal(chatContent('Halo', []), 'Halo');
 });
 test('cloud prices replace every local rate and GPU checks fail closed', () => {
   const machine = { gpu: 'NVIDIA L4', rate: 99 };
