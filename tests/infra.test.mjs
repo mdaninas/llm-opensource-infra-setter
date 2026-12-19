@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { insertSpeech, wav } from '../static/js/speech.js';
 import { recommend, vmCost, readyToDeploy } from '../static/js/pages/compute.js';
-import { quotaWarning, requestTarget, syncRequest } from '../static/js/pages/gpu-quota.js';
+import { canRequestBoth, quotaReason, quotaWarning, requestTarget, syncRequest } from '../static/js/pages/gpu-quota.js';
 import { example, estimate, loadModel, modelId, profileFromHub } from '../static/js/infra.js';
 
 const base = { ...example, bits: 16, tokens: 8192, parallel: 1, capacity: 24, reserve: 15 };
@@ -80,6 +80,27 @@ test('request targets are absolute, bounded, and suppressed during review or quo
     assert.equal(requestTarget({ ...empty, request }), null);
     assert.equal(readyToDeploy({ gpu: 'NVIDIA L4' }, { rates: {}, quota: { ...empty, request } }), false);
   }
+});
+test('combined GPU increases require two missing and adjustable limits', () => {
+  const full = { limit: 3, usage: 3, remaining: 0 };
+  const zero = { limit: 0, usage: 0, remaining: 0 };
+  assert.ok(canRequestBoth({ global: full, regional: zero }));
+  for (const item of [{ remaining: 1 }, { blocked: 'Not eligible' },
+    { request: { status: 'pending' } }, { request: { granted: 1 } }]) {
+    assert.equal(canRequestBoth({ global: { ...zero, ...item }, regional: full }), false);
+    assert.equal(canRequestBoth({ global: full, regional: { ...zero, ...item } }), false);
+  }
+});
+test('GPU justification follows the model, task and separate target limits without credentials', () => {
+  const vm = { model: 'google/gemma-4-E4B-it', task: 'Chat multimodal', vram: 20, machine: 'g2-standard-8',
+    gpu: 'NVIDIA L4', region: 'asia-southeast1', account: 'private@example.org', source: 'private-url' };
+  const text = quotaReason(vm, { global: 4, regional: 1 });
+  for (const phrase of [vm.model, vm.machine, vm.gpu, vm.region, '20 GiB', 'chat multimodal', 'global menjadi 4',
+    'asia-southeast1 menjadi 1']) assert.ok(text.includes(phrase), phrase);
+  assert.doesNotMatch(text, /private|undefined/);
+  const speech = quotaReason({ ...vm, model: 'openai/whisper-small', task: 'Transkripsi suara' }, { regional: 2 });
+  assert.match(speech, /openai\/whisper-small untuk transkripsi suara/);
+  assert.doesNotMatch(speech, /global|gemma/i);
 });
 test('GPU status refresh preserves a new submission until the list catches up', () => {
   const pending = { status: 'pending', updated_at: '2026-04-20T15:30:00Z' };

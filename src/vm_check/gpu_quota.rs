@@ -18,22 +18,39 @@ type Reply = ApiResult<Json<Value>>;
 pub struct Increase {
     #[serde(flatten)]
     vm: Request,
+    #[serde(flatten)]
+    details: Details,
     scope: String,
     target: i64,
+}
+
+#[derive(Deserialize)]
+pub struct CombinedIncrease {
+    #[serde(flatten)]
+    vm: Request,
+    #[serde(flatten)]
+    details: Details,
+    global: i64,
+    regional: i64,
+}
+
+#[derive(Deserialize)]
+struct Details {
     email: String,
     reason: String,
     confirm: bool,
 }
 
-impl Increase {
-    fn validate(&self) -> ApiResult<()> {
+impl Details {
+    fn validate(&self, targets: &[i64]) -> ApiResult<()> {
         if !self.confirm {
             return Err(bad("Konfirmasikan pengajuan kenaikan kuota GPU."));
         }
-        if !matches!(self.scope.as_str(), "regional" | "global")
-            || !(1..=i32::MAX as i64).contains(&self.target)
+        if targets
+            .iter()
+            .any(|target| !(1..=i32::MAX as i64).contains(target))
         {
-            return Err(bad("Cakupan atau batas kuota tidak valid."));
+            return Err(bad("Batas kuota tidak valid."));
         }
         let email = self.email.trim();
         let valid = email.split_once('@').is_some_and(|(user, domain)| {
@@ -181,28 +198,19 @@ impl Client<'_> {
         })
     }
 
-    async fn submit(&self, scope: &mut Scope, input: &Increase) -> ApiResult<()> {
+    async fn submit(&self, scope: &mut Scope, target: i64, details: &Details) -> ApiResult<()> {
         if let Some(reason) = &scope.blocked {
             return Err(bad(reason.clone()));
         }
-        if scope
-            .request
-            .as_ref()
-            .is_some_and(|r| r.status == "pending")
-        {
+        if scope.pending() {
             return Err(bad("Google masih meninjau pengajuan untuk kuota ini."));
         }
-        if scope
-            .request
-            .as_ref()
-            .and_then(|r| r.granted)
-            .is_some_and(|n| n == -1 || n as f64 > scope.quota.limit)
-        {
+        if scope.awaiting_activation() {
             return Err(bad(
                 "Batas baru telah disetujui. Periksa kembali setelah Compute Engine memperbarui kuota.",
             ));
         }
-        if input.target as f64 <= scope.quota.limit.max(scope.quota.usage) {
+        if target as f64 <= scope.quota.limit.max(scope.quota.usage) {
             return Err(bad(
                 "Batas baru harus lebih tinggi dari kuota saat ini. Periksa kembali status.",
             ));
@@ -213,11 +221,11 @@ impl Client<'_> {
         }
         // A rejected increase from 2 to 3 can return grantedValue=2.
         annotations["llmd-baseline"] = json!((scope.quota.limit as i64).to_string());
-        annotations["llmd-target"] = json!(input.target.to_string());
+        annotations["llmd-target"] = json!(target.to_string());
         let mut body = json!({
             "service": SERVICE, "quotaId":scope.quota_id, "dimensions":scope.dimensions,
-            "quotaConfig":{"preferredValue":input.target.to_string(),"annotations":annotations},
-            "contactEmail": input.email.trim(), "justification":input.reason.trim(),
+            "quotaConfig":{"preferredValue":target.to_string(),"annotations":annotations},
+            "contactEmail": details.email.trim(), "justification":details.reason.trim(),
         });
         let base = format!("{}/quotaPreferences", self.parent);
         let req = if scope.previous.is_null() {
@@ -244,11 +252,47 @@ impl Client<'_> {
             self.http.patch(format!("{}/{name}?updateMask=quotaConfig.preferredValue,quotaConfig.annotations,contactEmail,justification", self.root))
         };
         let response = self.send(req.json(&body), true).await?;
-        let result = summary(&response).filter(|r| r.requested==input.target && scope.matches(&response))
-            .ok_or_else(||bad("Google belum mengonfirmasi nilai kuota. Periksa status sebelum mengirim ulang."))?;
+        let result = summary(&response)
+            .filter(|r| r.requested == target && scope.matches(&response))
+            .ok_or_else(|| bad("Google belum mengonfirmasi nilai kuota. Periksa status sebelum mengirim ulang."))?;
         scope.request = Some(result);
         Ok(())
     }
+
+    async fn submit_missing(&self, mut quota: Scope, target: i64, details: &Details) -> Outcome {
+        // Both quotas cover the same one-GPU VM. Recheck the current state in
+        // case the other request succeeded in a previous attempt or another tab.
+        if quota.quota.remaining >= 1.0 || quota.pending() || quota.awaiting_activation() {
+            return Outcome {
+                quota,
+                sent: false,
+                error: None,
+            };
+        }
+        let result = self.submit(&mut quota, target, details).await;
+        Outcome {
+            quota,
+            sent: result.is_ok(),
+            error: result.err().map(|e| e.1),
+        }
+    }
+
+    async fn submit_both(&self, report: Report, input: &CombinedIncrease) -> Value {
+        // Google processes preferences independently. Always collect both
+        // outcomes, including the successful one if the other write fails.
+        let (global, regional) = tokio::join!(
+            self.submit_missing(report.global, input.global, &input.details),
+            self.submit_missing(report.regional, input.regional, &input.details)
+        );
+        json!({ "global": global, "regional": regional })
+    }
+}
+
+#[derive(Serialize)]
+struct Outcome {
+    quota: Scope,
+    sent: bool,
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -292,6 +336,17 @@ fn eligibility(info: &Value) -> Option<String> {
 }
 
 impl Scope {
+    fn pending(&self) -> bool {
+        self.request.as_ref().is_some_and(|r| r.status == "pending")
+    }
+
+    fn awaiting_activation(&self) -> bool {
+        self.request
+            .as_ref()
+            .and_then(|r| r.granted)
+            .is_some_and(|n| n == -1 || n as f64 > self.quota.limit)
+    }
+
     fn matches(&self, p: &Value) -> bool {
         p["service"] == SERVICE
             && p["quotaId"] == self.quota_id
@@ -445,15 +500,24 @@ pub async fn status(State(st): State<Shared>, Json(vm): Json<Request>) -> Reply 
 }
 
 pub async fn submit(State(st): State<Shared>, Json(input): Json<Increase>) -> Reply {
-    input.validate()?;
+    input.details.validate(&[input.target])?;
+    if !matches!(input.scope.as_str(), "regional" | "global") {
+        return Err(bad("Cakupan kuota tidak valid."));
+    }
     let (client, mut report) = load(&st, &input.vm).await?;
     let scope = if input.scope == "global" {
         &mut report.global
     } else {
         &mut report.regional
     };
-    client.submit(scope, &input).await?;
+    client.submit(scope, input.target, &input.details).await?;
     Ok(Json(json!(scope)))
+}
+
+pub async fn submit_both(State(st): State<Shared>, Json(input): Json<CombinedIncrease>) -> Reply {
+    input.details.validate(&[input.global, input.regional])?;
+    let (client, report) = load(&st, &input.vm).await?;
+    Ok(Json(client.submit_both(report, &input).await))
 }
 
 #[cfg(test)]

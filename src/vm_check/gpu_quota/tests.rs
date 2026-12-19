@@ -148,19 +148,134 @@ async fn reads_paged_google_status_creates_and_updates_only_the_intended_prefere
         .unwrap();
     assert!(report.regional.request.is_none());
     let mut request = input();
-    api.submit(&mut report.regional, &request).await.unwrap();
-    assert!(api.submit(&mut report.regional, &request).await.is_err());
+    api.submit(&mut report.regional, request.target, &request.details)
+        .await
+        .unwrap();
+    assert!(
+        api.submit(&mut report.regional, request.target, &request.details)
+            .await
+            .is_err()
+    );
     request.scope = "global".into();
     request.target = 1;
-    assert!(api.submit(&mut report.global, &request).await.is_err());
+    assert!(
+        api.submit(&mut report.global, request.target, &request.details)
+            .await
+            .is_err()
+    );
     request.target = 2;
-    api.submit(&mut report.global, &request).await.unwrap();
-    assert!(api.submit(&mut report.global, &request).await.is_err());
+    api.submit(&mut report.global, request.target, &request.details)
+        .await
+        .unwrap();
+    assert!(
+        api.submit(&mut report.global, request.target, &request.details)
+            .await
+            .is_err()
+    );
     let result = json!(report);
     assert_eq!(result["global"]["request"]["status"], "approved");
     assert_eq!(result["global"]["limit"], 1.0);
     assert_eq!(result["regional"]["request"]["status"], "pending");
     assert_eq!(result["regional"]["request"]["id"], "tracking");
     assert!(!result.to_string().contains("test@example.org"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn combined_request_keeps_partial_success_and_retries_only_missing_quotas() {
+    use axum::routing::post;
+    use std::sync::{Arc, Mutex};
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let log = writes.clone();
+    let app = Router::new().route(
+        &format!("/{PARENT}/quotaPreferences"),
+        post(move |Json(mut body): Json<Value>| {
+            let log = log.clone();
+            async move {
+                let mut log = log.lock().unwrap();
+                let first_regional = body["quotaId"] == L4 && !log.contains(&L4.to_owned());
+                let id = body["quotaId"].as_str().unwrap();
+                log.push(id.to_owned());
+                assert_eq!(body["contactEmail"], "test@example.org");
+                assert_eq!(body["justification"], "Gemma 4 inference");
+                assert_eq!(
+                    body["quotaConfig"]["preferredValue"],
+                    if id == L4 { "1" } else { "3" }
+                );
+                if first_regional {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":{"message":"Denied"}})),
+                    );
+                }
+                body["reconciling"] = json!(true);
+                (StatusCode::OK, Json(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let api = Client {
+        http: &http,
+        project: "demo-project",
+        parent: PARENT.into(),
+        root: &root,
+        token: "fake".into(),
+    };
+    let input: CombinedIncrease = serde_json::from_value(json!({
+        "project":"demo-project","zone":"asia-southeast1-a","machine":"g2-standard-8",
+        "global":3,"regional":1,"confirm":true,"reason":"Gemma 4 inference","email":"test@example.org"
+    })).unwrap();
+    let infos = [
+        json!({"metric":"compute.googleapis.com/gpus_all_regions","quotaId":"all"}),
+        json!({"metric":"compute.googleapis.com/gpus_per_gpu_family","quotaId":L4,"dimensions":["region","gpu_family"]}),
+    ];
+    let report = |prefs: &[Value]| Report {
+        global: Scope::resolve(
+            Quota {
+                limit: 2.,
+                usage: 2.,
+                remaining: 0.,
+            },
+            "GPUS_ALL_REGIONS",
+            REGION,
+            &infos,
+            prefs,
+        ),
+        regional: Scope::resolve(quota(), "NVIDIA_L4_GPUS", REGION, &infos, prefs),
+    };
+    let first = api.submit_both(report(&[]), &input).await;
+    assert_eq!(first["global"]["sent"], true);
+    assert_eq!(first["global"]["quota"]["request"]["status"], "pending");
+    assert_eq!(first["regional"]["sent"], false);
+    assert!(
+        first["regional"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cloudquotas.quotas.update")
+    );
+    let pending = json!({"quotaId":"all","service":SERVICE,"reconciling":true,"quotaConfig":{"preferredValue":"3"}});
+    let retry = api.submit_both(report(&[pending]), &input).await;
+    assert_eq!(retry["global"]["sent"], false);
+    assert_eq!(retry["global"]["quota"]["request"]["status"], "pending");
+    assert!(retry["global"]["error"].is_null());
+    assert_eq!(retry["regional"]["sent"], true);
+    assert!(retry["regional"]["error"].is_null());
+    let mut fresh = report(&[]);
+    fresh.global.quota.remaining = 1.;
+    fresh.regional.blocked = Some("Not eligible".into());
+    let skipped = api.submit_both(fresh, &input).await;
+    assert_eq!(skipped["global"]["sent"], false);
+    assert_eq!(skipped["regional"]["error"], "Not eligible");
+    let granted = json!({"quotaId":"all","service":SERVICE,"quotaConfig":{"preferredValue":"3","grantedValue":"3"}});
+    let mut waiting = report(&[granted]);
+    waiting.regional.quota.remaining = 1.;
+    let skipped = api.submit_both(waiting, &input).await;
+    assert_eq!(skipped["global"]["sent"], false);
+    assert_eq!(skipped["global"]["quota"]["request"]["status"], "approved");
+    assert_eq!(writes.lock().unwrap().len(), 3);
     task.abort();
 }

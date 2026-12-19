@@ -286,6 +286,14 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+.gpu-quota-form .gpu-request { gap: 6px; }
+.gpu-quota-form .form-grid { margin-top: 6px; }
+.gpu-quota-form .gpu-request small { margin: 0; }
+.gpu-reason textarea { line-height: 1.45; }
+.gpu-reason .btn { margin-top: 4px; }
+@media (max-width: 450px) {
+  .gpu-quota-form .form-grid { grid-template-columns: 1fr; }
+}
 .gpu-request small {
   display: block;
   font-size: 12px;

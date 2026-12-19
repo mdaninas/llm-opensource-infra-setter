@@ -163,20 +163,26 @@ def check_api(api, mock, legacy, password):
     quota = "/api/cloud/gpu-quota/"
     call(quota + "status", "POST", gpu, status=400, headers=proxied)
     call(quota + "status", "POST", gpu, status=403, headers={**proxied, "Sec-Fetch-Site": "cross-site"})
-    increase = {**gpu, "scope": "regional", "target": 1, "email": "test@example.com",
-                "reason": "Test inference", "confirm": True}
-    offline = call(quota + "request", "POST", increase, status=400, headers=proxied)
-    assert "Cloud Shell" in offline["error"]
-    for invalid in ({"scope": "other"}, {"target": 0}, {"target": 2**31}, {"email": "invalid"},
-                    {"reason": "  "}, {"reason": "x" * 1001}, {"machine": "e2-standard-4"}, {"zone": "invalid"}):
-        result = call(quota + "request", "POST", {**increase, **invalid}, status=400, headers=proxied)
-        assert result["error"] != offline["error"], invalid
+    contact = {**gpu, "email": "test@example.com", "reason": "Test inference", "confirm": True}
+    increase = {**contact, "scope": "regional", "target": 1}
+    both = {**contact, "global": 2, "regional": 1}
+    for action, payload, invalid_limits in [
+        ("request", increase, [{"scope": "other"}, {"target": 0}, {"target": 2**31}]),
+        ("request-both", both, [{scope: n} for scope in ("global", "regional") for n in (0, 2**31)]),
+    ]:
+        offline = call(quota + action, "POST", payload, status=400, headers=proxied)
+        assert "Cloud Shell" in offline["error"]
+        for invalid in (*invalid_limits, {"email": "invalid"}, {"reason": "  "}, {"reason": "x" * 1001},
+                        {"machine": "e2-standard-4"}, {"zone": "invalid"}):
+            result = call(quota + action, "POST", {**payload, **invalid}, status=400, headers=proxied)
+            assert result["error"] != offline["error"], (action, invalid)
     vm_request = {"project": "smoke-test", "name": "llm-test", "zone": "asia-southeast2-a",
                   "model": vm_catalog["models"][0]["id"], "cpu": 2, "disk": 30, "confirm": False}
     call("/api/providers", "POST", {"id": "gcp-vm-reserved", "name": "Invalid"}, status=400)
     for path, body in [("/api/cloud/models", deployment), ("/api/cloud/projects/smoke-test/enable", {"confirm": False}),
                        (quota + "enable", {"project": gpu["project"], "confirm": False}),
                        (quota + "request", {**increase, "scope": "global", "confirm": False}),
+                       (quota + "request-both", {**both, "confirm": False}),
                        ("/api/cloud/vm-check/enable", vm_request), ("/api/cloud/vms", vm_request)]:
         response = call(path, "POST", body, status=400, headers=proxied)
         assert "Konfirmasikan" in response["error"]

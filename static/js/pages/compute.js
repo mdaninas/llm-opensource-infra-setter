@@ -284,6 +284,7 @@ export function computeModels(ctx, inventoryChanged = () => {}) {
         actions.append(button(needed ? 'Ajukan kenaikan kuota' : 'Status pengajuan', needed ? 'plus' : 'clock',
           () => gpuQuotaDialog({
             project, account, machine: current.machine, zone: zone.value, region: region.value, gpu: current.gpu,
+            model: data.model || data.repo, task: tasks[data.task || 'chat'], vram: data.vram,
             signal: checking.signal, recheck: () => checkCloud()
           }), needed ? 'small primary' : 'small'));
       }
